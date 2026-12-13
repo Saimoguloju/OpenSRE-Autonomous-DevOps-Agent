@@ -42,13 +42,13 @@
     },
     {
       "type": "piechart",
-      "title": "Incidents by Status",
+      "title": "Incidents by Outcome",
       "gridPos": { "h": 6, "w": 9, "x": 15, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
-          "expr": "sum by (status) (opensre_incidents_total)",
-          "legendFormat": "{{status}}"
+          "expr": "sum by (outcome) (opensre_incident_outcomes_total)",
+          "legendFormat": "{{outcome}}"
         }
       ]
     },

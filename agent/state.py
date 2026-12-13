@@ -17,7 +17,8 @@ class IncidentState(TypedDict):
     metric: Metric
     severity: Literal["low", "medium", "high", "critical"]
     root_cause: Optional[str]  # Claude's analysis
-    recommended_action: Optional[str]  # Claude's suggestion
+    recommended_action: Optional[str]  # Claude's suggestion (advisory text)
+    planned_action: Optional[str]  # exact command(s) OpenSRE runs on approval
     action_taken: Optional[str]  # what was actually done
     status: Literal[
         "detected", "analyzing", "awaiting_approval", "acting", "resolved", "ignored"
@@ -40,6 +41,7 @@ def new_incident(metric: Metric, severity: str) -> IncidentState:
         severity=severity,
         root_cause=None,
         recommended_action=None,
+        planned_action=None,
         action_taken=None,
         status="detected",
         slack_message_ts=None,

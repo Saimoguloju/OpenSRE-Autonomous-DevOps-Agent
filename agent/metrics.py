@@ -2,8 +2,17 @@ from prometheus_client import Counter, Gauge, Histogram
 
 INCIDENTS_TOTAL = Counter(
     "opensre_incidents_total",
-    "Total count of incidents detected by OpenSRE.",
+    "Total count of incidents detected by OpenSRE "
+    "(status = state right after the first analysis pass).",
     ["source", "severity", "status"],
+)
+
+# Final outcome of every incident, whichever path closed it (autonomous action,
+# Slack/Telegram approval or ignore, or a guardrail block).
+INCIDENT_OUTCOMES = Counter(
+    "opensre_incident_outcomes_total",
+    "Incidents that reached a terminal state, by outcome.",
+    ["source", "severity", "outcome"],
 )
 
 # Currently-open incidents (not yet resolved or ignored), broken down by severity.
@@ -62,6 +71,18 @@ def observe_approval(created_at: str) -> None:
     seconds = _seconds_since(created_at)
     if seconds is not None and seconds >= 0:
         APPROVAL_LATENCY_SECONDS.observe(seconds)
+
+
+def record_outcome(state, outcome: str) -> None:
+    """Count a terminal outcome: "resolved", "ignored" or "blocked"."""
+    try:
+        INCIDENT_OUTCOMES.labels(
+            source=state["metric"]["source"],
+            severity=state["severity"],
+            outcome=outcome,
+        ).inc()
+    except Exception:  # pragma: no cover - metrics are best-effort
+        pass
 
 
 def refresh_active_incidents(store) -> None:

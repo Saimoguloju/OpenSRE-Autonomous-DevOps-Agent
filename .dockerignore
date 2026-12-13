@@ -1,0 +1,34 @@
+# Secrets — never bake these into the image (pass them via env_file instead)
+.env
+.env.*
+!.env.example
+
+# Local state
+*.db
+*.sqlite3
+post_mortems/
+data/
+
+# Python / tooling
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# Repo / editor / CI metadata not needed at runtime
+.git/
+.github/
+.vscode/
+.idea/
+.claude/
+tests/
+grafana/
+*.log

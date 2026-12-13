@@ -86,6 +86,30 @@ class Config:
         default_factory=lambda: os.getenv("WHATSAPP_ALERT_NUMBERS", "")
     )
 
+    # ── Approval authorization (optional but strongly recommended) ──────────
+    # Comma-separated IDs allowed to press Fix It / Ignore. Empty = anyone who
+    # can see the alert may decide (a warning is logged at startup).
+    #   Slack:    member IDs, e.g. "U012ABCDEF,U034GHIJKL"
+    #   Telegram: numeric user IDs, e.g. "123456789,987654321"
+    slack_approver_ids_raw: str = field(
+        default_factory=lambda: os.getenv("SLACK_APPROVER_IDS", "")
+    )
+    telegram_approver_ids_raw: str = field(
+        default_factory=lambda: os.getenv("TELEGRAM_APPROVER_IDS", "")
+    )
+
+    # ── Remediation targets ─────────────────────────────────────────────────
+    # Host CPU/memory alerts are remediated against this Kubernetes deployment.
+    remediation_deployment: str = field(
+        default_factory=lambda: os.getenv("REMEDIATION_DEPLOYMENT", "api-deployment")
+    )
+    remediation_namespace: str = field(
+        default_factory=lambda: os.getenv("REMEDIATION_NAMESPACE", "production")
+    )
+    cpu_scale_replicas: int = field(
+        default_factory=lambda: int(os.getenv("CPU_SCALE_REPLICAS", "3"))
+    )
+
     # ── Monitor thresholds ──────────────────────────────────────────────────
     cpu_threshold_pct: float = field(
         default_factory=lambda: float(os.getenv("CPU_THRESHOLD_PCT", "85"))
@@ -98,6 +122,10 @@ class Config:
     )
     poll_interval_seconds: int = field(
         default_factory=lambda: int(os.getenv("POLL_INTERVAL_SECONDS", "30"))
+    )
+    # Container restarts (while in CrashLoopBackOff) before a pod alert fires.
+    k8s_restart_threshold: int = field(
+        default_factory=lambda: int(os.getenv("K8S_RESTART_THRESHOLD", "5"))
     )
 
     # ── Alert deduplication ─────────────────────────────────────────────────
@@ -127,6 +155,20 @@ class Config:
     # PostgreSQL URL — only needed when SIMULATION_MODE=false and using real DB tools
     # Example: postgresql://user:password@localhost:5432/mydb
     db_url: str = field(default_factory=lambda: os.getenv("DATABASE_URL", ""))
+    # Where generated post-mortem Markdown files are written.
+    post_mortem_dir: str = field(
+        default_factory=lambda: os.getenv("POST_MORTEM_DIR", "post_mortems")
+    )
+
+    # ── Metrics / health server ─────────────────────────────────────────────
+    # Defaults to localhost; the Docker image sets METRICS_HOST=0.0.0.0 so
+    # Prometheus can scrape it from another container.
+    metrics_host: str = field(
+        default_factory=lambda: os.getenv("METRICS_HOST", "127.0.0.1")
+    )
+    metrics_port: int = field(
+        default_factory=lambda: int(os.getenv("METRICS_PORT", "8000"))
+    )
 
     # ── AWS (optional) ──────────────────────────────────────────────────────
     aws_region: str = field(
@@ -172,18 +214,34 @@ class Config:
                 "Valid options: anthropic, openai, google."
             )
 
+        import logging
+
+        log = logging.getLogger("opensre.config")
+
         # Warn if no notification channel is configured
         has_slack = bool(self.slack_bot_token)
         has_telegram = bool(self.telegram_bot_token and self.telegram_chat_id)
         has_whatsapp = bool(self.twilio_account_sid and self.whatsapp_alert_numbers)
+        has_discord = bool(self.discord_webhook_url)
 
-        if not (has_slack or has_telegram or has_whatsapp):
+        if not (has_slack or has_telegram or has_whatsapp or has_discord):
             # Console fallback is still available — just warn, don't fail
-            import logging
-
-            logging.getLogger("opensre.config").warning(
-                "No notification channel configured (Slack/Telegram/WhatsApp). "
+            log.warning(
+                "No notification channel configured (Slack/Telegram/WhatsApp/Discord). "
                 "Alerts will print to console only."
+            )
+
+        # Interactive approvals without an allowlist let anyone who can see the
+        # alert trigger remediation.
+        if has_slack and not self.slack_approver_ids:
+            log.warning(
+                "SLACK_APPROVER_IDS is empty — any Slack user who can see the alert "
+                "can approve remediation."
+            )
+        if has_telegram and not self.telegram_approver_ids:
+            log.warning(
+                "TELEGRAM_APPROVER_IDS is empty — any member of the Telegram chat "
+                "can approve remediation."
             )
 
         if not self.simulation_mode and not self.db_url:
@@ -207,7 +265,22 @@ class Config:
         """Return list of WhatsApp 'whatsapp:+XXXX' strings."""
         if not self.whatsapp_alert_numbers:
             return []
-        return [n.strip() for n in self.whatsapp_alert_numbers.split(",") if n.strip()]
+        return _split_csv(self.whatsapp_alert_numbers)
+
+    @property
+    def slack_approver_ids(self) -> list[str]:
+        return _split_csv(self.slack_approver_ids_raw)
+
+    @property
+    def telegram_approver_ids(self) -> list[str]:
+        return _split_csv(self.telegram_approver_ids_raw)
+
+
+def _split_csv(value: str) -> list[str]:
+    """Split a comma-separated env value into trimmed, non-empty items."""
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 
 config = Config()

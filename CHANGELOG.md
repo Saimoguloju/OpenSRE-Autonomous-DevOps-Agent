@@ -34,7 +34,54 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fan-out, notifier message builders, the decision logic, and an end-to-end
   graph run with a mocked Claude client.
 
+### Security
+- Added `.dockerignore`: `.env` (API keys/tokens), local databases and `venv/`
+  were previously copied into the Docker image by `COPY . .`.
+- Container runs as a non-root user; Grafana admin password comes from
+  `GRAFANA_ADMIN_PASSWORD` (no more `admin/admin`); images pinned to versions.
+- Approver allowlists (`SLACK_APPROVER_IDS`, `TELEGRAM_APPROVER_IDS`); Telegram
+  callbacks from chats other than `TELEGRAM_CHAT_ID` are rejected.
+- Metrics/health server binds `127.0.0.1` by default (`METRICS_HOST`/`METRICS_PORT`).
+- Real-mode `kill_slow_queries` only terminates client backends in the current
+  database (never autovacuum/replication workers or its own session).
+- `explain_query` accepts a single SELECT/WITH only and runs in a read-only,
+  rolled-back transaction (`EXPLAIN ANALYZE` executes the statement).
+
 ### Fixed
+- **Slack "Fix It" never executed**: listeners were started before
+  `asyncio.run()`, so the captured loop was never running and approved incidents
+  stuck in `acting`. Listeners now start inside the running loop, decisions run
+  in the listener thread, and results are broadcast to every channel.
+- **Telegram alerts were rejected** for metrics like `cpu_usage` (legacy
+  Markdown fails on an unmatched `_`). Messages now use escaped HTML.
+- **Guardrails validated the wrong thing**: they checked the LLM's prose (and
+  blocked normal advice containing `;`) while the commands actually executed
+  were never checked. Every executed command is now validated (also inside
+  `_kubectl`), the advice is screened only for destructive intent, and alerts
+  show the exact command "Fix It will run" (`planned_action`).
+- **Wrong remediation targets**: Kubernetes alerts lost their namespace; memory
+  alerts tried to delete a pod named after a deployment (now a rollout restart);
+  `kubectl delete --grace-period=0` without `--force` is rejected by kubectl.
+  Targets are configurable (`REMEDIATION_DEPLOYMENT`, `REMEDIATION_NAMESPACE`,
+  `CPU_SCALE_REPLICAS`).
+- **Double execution**: approving twice, on both channels, or after an ignore
+  re-ran the fix. Decisions are now claimed atomically (`awaiting_approval` only).
+- Failed remediations (kubectl/DB errors) are no longer marked resolved; the
+  incident stays open for retry.
+- Auto-resolved incidents now update the original Slack message (timestamp was
+  missing); recording the timestamp no longer overwrites a concurrent decision.
+- Similar-incident search ignored snake_case metric names (`slow_query` produced
+  no tokens).
+- The event loop no longer blocks on LLM calls, monitor polling, Slack or Twilio.
+- `opensre_incident_outcomes_total` records final outcomes for every path; the
+  Grafana "Incidents by Outcome" panel uses it.
+- Real-mode Kubernetes and database monitors implemented (were no-ops).
+- Mock-key mode is fully offline (no requests sent to a real LLM API).
+- Unparseable audits default to confidence 0 (was 75); the critique node uses
+  `AUTO_APPROVE_MIN_CONFIDENCE` instead of a hard-coded 80.
+- SQLite connections are now closed; Discord embed fields are length-limited;
+  the cooldown map is pruned; Discord counts as a configured channel; Slack shows
+  "Analyzing..." instead of "None"; tests no longer write to the repo root.
 - Console output is forced to UTF-8, fixing a `UnicodeEncodeError` crash when
   printing the banner/emojis on a non-UTF-8 (cp1252) Windows console.
 - WhatsApp alerts no longer instruct users to "reply approve" (there was no

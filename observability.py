@@ -63,12 +63,18 @@ def health_payload(store) -> dict:
     }
 
 
-def start_metrics_server(store=None, port: int = 8000) -> ThreadingHTTPServer:
-    """Start the metrics + health server in a daemon thread. Returns the server."""
-    server = ThreadingHTTPServer(("", port), _make_handler(store))
+def start_metrics_server(
+    store=None, host: str = "127.0.0.1", port: int = 8000
+) -> ThreadingHTTPServer:
+    """Start the metrics + health server in a daemon thread. Returns the server.
+
+    Binds to localhost by default; set METRICS_HOST=0.0.0.0 (as the Docker
+    image does) to expose it to Prometheus on another host/container.
+    """
+    server = ThreadingHTTPServer((host, port), _make_handler(store))
     thread = threading.Thread(target=server.serve_forever, daemon=True, name="metrics")
     thread.start()
     logger.info(
-        "Metrics + health server started on port %d (/metrics, /healthz).", port
+        "Metrics + health server started on %s:%d (/metrics, /healthz).", host, port
     )
     return server

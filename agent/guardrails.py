@@ -28,12 +28,36 @@ FORBIDDEN_NAMESPACES = [
 ]
 
 
+_NAMESPACE_RE = re.compile(
+    r"(?:(?<![\w-])-n\s*|--namespace[=\s]+)([a-zA-Z0-9_-]+)", re.IGNORECASE
+)
+
+
 class RemediationGuardrail:
     """
-    Validates and sanitizes proposed SRE execution commands.
-    Ensures that AI recommendations do not introduce security issues, command injections,
-    or catastrophic actions.
+    Validates proposed and executed SRE actions.
+
+    Two entry points:
+      • ``validate_command`` — strict check for a concrete command that is about
+        to be executed (rejects chaining, destructive patterns, system namespaces).
+      • ``validate_recommendation`` — screens the LLM's free-text advice for
+        destructive *intent*. Prose naturally contains ";" and words like
+        "delete", so chaining/SQL-shape rules are not applied to it.
     """
+
+    @staticmethod
+    def validate_recommendation(text: str) -> Tuple[bool, str]:
+        """Return (is_safe, reason) for an LLM-written recommendation."""
+        if not text:
+            return True, ""
+        lowered = text.lower()
+        for pattern in DANGEROUS_PATTERNS:
+            if re.search(pattern, lowered):
+                return False, f"Dangerous command pattern matched: '{pattern}'"
+        for ns in _NAMESPACE_RE.findall(lowered):
+            if ns in FORBIDDEN_NAMESPACES:
+                return False, f"Access to system namespace '{ns}' is forbidden"
+        return True, ""
 
     @staticmethod
     def validate_command(command: str) -> Tuple[bool, str]:
@@ -61,14 +85,13 @@ class RemediationGuardrail:
 
         # 3. Check for namespace access in kubectl commands
         if "kubectl" in cmd_lower:
-            # Extract namespace if present: -n <namespace> or --namespace=<namespace> or --namespace <namespace>
-            ns_match = re.search(
-                r"(?:-n\s+|--namespace=|\s+--namespace\s+)([a-zA-Z0-9_-]+)", cmd_lower
-            )
-            if ns_match:
-                ns = ns_match.group(1).strip()
-                if ns in FORBIDDEN_NAMESPACES:
-                    return False, f"Access to system namespace '{ns}' is forbidden"
+            # Extract every namespace flag: -n <ns>, -n<ns>, --namespace=<ns>,
+            # --namespace <ns>. All occurrences are checked, not just the first.
+            namespaces = _NAMESPACE_RE.findall(cmd_lower)
+            if namespaces:
+                for ns in namespaces:
+                    if ns in FORBIDDEN_NAMESPACES:
+                        return False, f"Access to system namespace '{ns}' is forbidden"
             else:
                 # If no namespace is specified, check if namespace flag is completely missing
                 # and if we should enforce that default kubectl target isn't system-wide

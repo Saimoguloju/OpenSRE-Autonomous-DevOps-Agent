@@ -224,24 +224,24 @@ python main.py --version
 ### Docker (one command)
 
 ```bash
-cp .env.example .env   # fill in ANTHROPIC_API_KEY at minimum
-docker-compose up
+cp .env.example .env   # fill in ANTHROPIC_API_KEY and GRAFANA_ADMIN_PASSWORD at minimum
+docker compose up
 ```
 
-This starts the agent (`:8000` metrics + health), Prometheus (`:9090`), and Grafana (`:3000`, admin/admin) with the **OpenSRE dashboard auto-provisioned**.
+This starts the agent (`:8000` metrics + health), Prometheus (`:9090`), and Grafana (`:3000`, user `admin`, password from `GRAFANA_ADMIN_PASSWORD`) with the **OpenSRE dashboard auto-provisioned**. The image runs as a non-root user, `.env` is excluded from the build context by `.dockerignore` (secrets are injected at runtime via `env_file`), and the incident DB and post-mortems persist on the `opensre_data` volume. The image does not bundle `kubectl` — for real-mode Kubernetes remediation, extend the image or run the agent where `kubectl` is configured.
 
 ---
 
 ## 📈 Observability
 
-OpenSRE exposes two endpoints on port `8000`:
+OpenSRE exposes two endpoints on `METRICS_HOST:METRICS_PORT` (default `127.0.0.1:8000`; the Docker image binds `0.0.0.0`):
 
 | Endpoint | Purpose |
 |---|---|
 | `/metrics` | Prometheus exposition |
 | `/healthz` | JSON liveness/readiness probe (`{status, simulation_mode, llm_provider, model, active_incidents}`) |
 
-**Metrics tracked:** `opensre_incidents_total` (by source/severity/status), `opensre_active_incidents` (gauge), `opensre_incident_resolution_seconds` (**MTTR**), `opensre_approval_latency_seconds`, `opensre_claude_latency_seconds`, and `opensre_action_duration_seconds`. A ready-made Grafana dashboard ([`grafana/dashboards/opensre.json`](grafana/dashboards/opensre.json)) is provisioned automatically via docker-compose.
+**Metrics tracked:** `opensre_incidents_total` (by source/severity/status after first analysis), `opensre_incident_outcomes_total` (final outcome: resolved / ignored / blocked / failed / no_action — whether closed autonomously or by a human), `opensre_active_incidents` (gauge), `opensre_incident_resolution_seconds` (**MTTR**), `opensre_approval_latency_seconds`, `opensre_claude_latency_seconds`, and `opensre_action_duration_seconds`. A ready-made Grafana dashboard ([`grafana/dashboards/opensre.json`](grafana/dashboards/opensre.json)) is provisioned automatically via docker-compose.
 
 ---
 
@@ -394,13 +394,23 @@ All configuration is done via environment variables. Set them in your `.env` fil
 | `CPU_THRESHOLD_PCT` | `85` | No | Alert when CPU exceeds this % |
 | `MEMORY_THRESHOLD_PCT` | `90` | No | Alert when memory exceeds this % |
 | `SLOW_QUERY_THRESHOLD_MS` | `500` | No | Alert on DB queries slower than this |
+| `K8S_RESTART_THRESHOLD` | `5` | No | Real mode: alert when a container in `CrashLoopBackOff` has restarted at least this many times |
+| `REMEDIATION_DEPLOYMENT` | `api-deployment` | No | Deployment acted on for host CPU (scale) and memory (rollout restart) alerts |
+| `REMEDIATION_NAMESPACE` | `production` | No | Namespace of `REMEDIATION_DEPLOYMENT` |
+| `CPU_SCALE_REPLICAS` | `3` | No | Replica count used when remediating a CPU alert |
 | `OPENSRE_DB_PATH` | `opensre_incidents.db` | No | SQLite file path for incident storage |
+| `POST_MORTEM_DIR` | `post_mortems` | No | Directory for generated post-mortem Markdown files |
+| `METRICS_HOST` | `127.0.0.1` | No | Bind address for `/metrics` + `/healthz` (`0.0.0.0` in Docker) |
+| `METRICS_PORT` | `8000` | No | Port for `/metrics` + `/healthz` |
 | `DATABASE_URL` | — | No | PostgreSQL URL for real DB mode (e.g. `postgresql://user:pass@host/db`) |
 | `SLACK_BOT_TOKEN` | — | No | Slack bot token (`xoxb-...`) |
 | `SLACK_APP_TOKEN` | — | No | Slack app token for Socket Mode (`xapp-...`) |
 | `SLACK_ALERT_CHANNEL` | `#incidents` | No | Slack channel to post alerts |
+| `SLACK_APPROVER_IDS` | — | Recommended | Comma-separated Slack member IDs allowed to press Fix It / Ignore (empty = anyone in the channel) |
 | `TELEGRAM_BOT_TOKEN` | — | No | Telegram bot token from @BotFather |
-| `TELEGRAM_CHAT_ID` | — | No | Telegram chat/group/channel ID |
+| `TELEGRAM_CHAT_ID` | — | No | Telegram chat/group/channel ID (button presses from other chats are rejected) |
+| `TELEGRAM_APPROVER_IDS` | — | Recommended | Comma-separated Telegram user IDs allowed to approve (empty = any chat member) |
+| `GRAFANA_ADMIN_PASSWORD` | — | Docker only | Grafana admin password (docker compose refuses to start without it) |
 | `TWILIO_ACCOUNT_SID` | — | No | Twilio Account SID |
 | `TWILIO_AUTH_TOKEN` | — | No | Twilio Auth Token |
 | `TWILIO_WHATSAPP_FROM` | `whatsapp:+14155238886` | No | WhatsApp sender number |
@@ -565,8 +575,10 @@ self.pagerduty = PagerDutyNotifier()
 - [x] Pluggable multi-provider LLM layer (Anthropic / OpenAI / Gemini)
 - [ ] Web dashboard with live incident feed
 - [x] GitHub Actions CI pipeline (black linting, syntax checking, test runner workflow)
-- [ ] Real AWS CloudWatch monitor integration
-- [x] Custom Safety Guardrails preventing destructive action execution (similar to OPA)
+- [ ] Real AWS CloudWatch monitor integration (`tools/aws_tools.py` exists but no monitor uses it yet)
+- [x] Basic real-mode monitors: Kubernetes CrashLoopBackOff (via `kubectl`) and PostgreSQL slow queries
+- [x] Approver allowlists, single-use decisions, and exact "Fix It will run" command shown on every alert
+- [x] Safety guardrails enforced on every executed `kubectl` command (pattern-based — a safety net, not a policy engine)
 - [x] Comprehensive PyTest unit test suite (covering storage, guardrails, nodes)
 
 ---

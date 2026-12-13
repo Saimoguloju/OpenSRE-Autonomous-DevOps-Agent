@@ -52,10 +52,39 @@ class NotificationDispatcher:
 
         logger.info("Notification channels active: %s", ", ".join(active))
 
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
     def start_listeners(self):
-        """Start interactive listeners for channels that support approvals."""
+        """Start interactive listeners for channels that support approvals.
+
+        Must be called from inside the running asyncio loop (e.g. from the
+        coroutine passed to ``asyncio.run``) so that decisions made in the
+        listener threads can broadcast their result back onto that loop.
+        """
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
+            logger.warning(
+                "start_listeners() called outside the event loop — approval "
+                "results will only be reported on the channel that decided."
+            )
+        if self._loop is not None:
+            self.slack.on_decided = self._broadcast_decision
+            self.telegram.on_decided = self._broadcast_decision
         self.slack.start_socket_mode()
         self.telegram.start_polling()
+
+    def _broadcast_decision(self, incident: IncidentState) -> None:
+        """Thread-safe: schedule a status update on every channel."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            logger.warning(
+                "Event loop unavailable — cannot broadcast update for incident %s",
+                incident["incident_id"],
+            )
+            return
+        asyncio.run_coroutine_threadsafe(self.send_update(incident), loop)
 
     # Backwards-compatible alias.
     def start_socket_mode(self):

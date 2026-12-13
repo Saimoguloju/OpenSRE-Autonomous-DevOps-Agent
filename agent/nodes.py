@@ -1,16 +1,44 @@
 import logging
+import re
 from datetime import datetime, UTC
+from functools import lru_cache
+from pathlib import Path
+from typing import Callable, List, Tuple
 
-from agent.state import IncidentState
+from agent.guardrails import RemediationGuardrail
+from agent.metrics import record_outcome
+from agent.state import IncidentState, Metric
 from config import config
 from llm import get_provider
 
 logger = logging.getLogger(__name__)
 
+# Substrings in a tool's result that mean the action did NOT succeed.
+_FAILURE_MARKERS = (
+    "BLOCKED BY SAFETY GUARDRAIL",
+    "kubectl error",
+    "kubectl not found",
+    "kubectl timed out",
+    "Failed to kill queries",
+)
+
+
+# Canned response used when the provider is configured with the "mock_key"
+# sentinel, so simulation / dry runs never send requests to a real API.
+_MOCK_ANALYSIS = (
+    "ROOT CAUSE: [MOCK] Simulated analysis — no LLM provider was called.\n"
+    "RECOMMENDED ACTION: Review and run the planned automated remediation.\n"
+    "RISK LEVEL: low\n"
+    "ESTIMATED FIX TIME: 5 minutes"
+)
+
 
 def _complete(system: str, user: str, max_tokens: int = 1024) -> str:
     """Send a prompt to the active LLM provider and return its text response."""
-    return get_provider().complete(system=system, user=user, max_tokens=max_tokens)
+    provider = get_provider()
+    if provider.is_mock:
+        return _MOCK_ANALYSIS
+    return provider.complete(system=system, user=user, max_tokens=max_tokens)
 
 
 def _is_mock() -> bool:
@@ -18,17 +46,124 @@ def _is_mock() -> bool:
     return get_provider().is_mock
 
 
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+@lru_cache(maxsize=4)
+def _store(db_path: str):
+    """One IncidentStore per DB path (avoids re-running schema checks per call)."""
+    from storage.incidents import IncidentStore
+
+    return IncidentStore(db_path)
+
+
+# ── Remediation planning ─────────────────────────────────────────────────────
+
+RemediationStep = Tuple[str, Callable[[], str]]
+
+
+def _split_k8s_host(host: str) -> Tuple[str, str]:
+    """Split a Kubernetes monitor host "namespace/pod" into (namespace, pod)."""
+    if "/" in host:
+        namespace, pod = host.split("/", 1)
+        return namespace, pod
+    return config.remediation_namespace, host
+
+
+def plan_remediation(metric: Metric) -> List[RemediationStep]:
+    """
+    Decide the exact, deterministic action(s) for an incident.
+
+    Returns ``(command_string, runner)`` pairs. The command string is what the
+    guardrail validates and what approvers are shown; the runner performs it.
+    """
+    from tools.db_tools import kill_slow_queries
+    from tools.k8s_tools import restart_pod, rollout_restart, scale_deployment
+
+    source = metric["source"]
+    deployment = config.remediation_deployment
+    namespace = config.remediation_namespace
+
+    if source == "cpu":
+        replicas = config.cpu_scale_replicas
+        return [
+            (
+                f"kubectl scale deployment {deployment} --replicas={replicas} "
+                f"-n {namespace}",
+                lambda: scale_deployment(deployment, replicas, namespace),
+            )
+        ]
+    if source == "memory":
+        return [
+            (
+                f"kubectl rollout restart deployment/{deployment} -n {namespace}",
+                lambda: rollout_restart(deployment, namespace),
+            )
+        ]
+    if source == "kubernetes":
+        pod_ns, pod = _split_k8s_host(metric["host"])
+        return [
+            (
+                f"kubectl delete pod {pod} -n {pod_ns}",
+                lambda: restart_pod(pod, pod_ns),
+            )
+        ]
+    if source == "database":
+        return [
+            (
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE <client query running longer than "
+                f"{config.slow_query_threshold_ms} ms>",
+                kill_slow_queries,
+            )
+        ]
+    return []
+
+
+def describe_plan(metric: Metric) -> str:
+    plan = plan_remediation(metric)
+    if not plan:
+        return "No automated remediation available — manual follow-up required."
+    return " ; then ".join(command for command, _ in plan)
+
+
+def _gather_context(metric: Metric) -> str:
+    """Collect live diagnostic context (pod logs / slow queries) for the LLM."""
+    try:
+        if metric["source"] == "kubernetes":
+            from tools.k8s_tools import get_pod_logs
+
+            namespace, pod = _split_k8s_host(metric["host"])
+            logs = get_pod_logs(pod, namespace, tail=30)
+            return f"\n\n=== RECENT POD LOGS ({namespace}/{pod}) ===\n{logs[-3000:]}\n"
+        if metric["source"] == "database":
+            from tools.db_tools import get_slow_queries
+
+            queries = get_slow_queries()[:5]
+            if queries:
+                lines = [
+                    f"- pid {q['pid']} ({q['duration_ms']:.0f} ms): {str(q['query'])[:200]}"
+                    for q in queries
+                ]
+                return "\n\n=== CURRENT SLOW QUERIES ===\n" + "\n".join(lines) + "\n"
+    except Exception as e:
+        logger.warning("Failed to gather diagnostic context: %s", e)
+    return ""
+
+
+# ── Graph nodes ──────────────────────────────────────────────────────────────
+
+
 def analyze_root_cause(state: IncidentState) -> IncidentState:
-    """Call Claude to analyze the incident and suggest a fix."""
+    """Call the LLM to analyze the incident and suggest a fix."""
     metric = state["metric"]
+    state["planned_action"] = describe_plan(metric)
 
     # Local SRE RAG: Fetch similar past resolved incidents to feed as context
     past_context = ""
     try:
-        from storage.incidents import IncidentStore
-
-        store = IncidentStore(config.db_path)
-        past_incidents = store.get_similar_resolved(
+        past_incidents = _store(config.db_path).get_similar_resolved(
             metric["source"], metric["name"], limit=3
         )
         if past_incidents:
@@ -37,13 +172,15 @@ def analyze_root_cause(state: IncidentState) -> IncidentState:
             )
             for idx, past in enumerate(past_incidents, 1):
                 past_context += f"[{idx}] Incident ID: {past['incident_id']}\n"
-                past_context += f"    Root Cause: {past.get('root_cause', 'N/A')}\n"
-                past_context += f"    Remediation Action Executed: {past.get('action_taken', 'N/A')}\n"
+                past_context += f"    Root Cause: {past.get('root_cause') or 'N/A'}\n"
+                past_context += f"    Remediation Action Executed: {past.get('action_taken') or 'N/A'}\n"
             past_context += (
                 "===========================================================\n"
             )
     except Exception as e:
         logger.warning("Failed to fetch past resolved incidents for RAG: %s", e)
+
+    diagnostics = _gather_context(metric)
 
     system_prompt = """You are OpenSRE, an expert Site Reliability Engineer AI.
 Your job is to analyze infrastructure incidents, identify root causes, and recommend specific remediation actions.
@@ -60,7 +197,8 @@ Metric: {metric['name']}
 Value: {metric['value']} {metric['unit']} (threshold: {metric['threshold']} {metric['unit']})
 Source: {metric['source']}
 Detected at: {metric['timestamp']}
-Severity: {state['severity']}{past_context}
+Severity: {state['severity']}
+Automated action OpenSRE will run if approved: {state['planned_action']}{diagnostics}{past_context}
 
 Analyze this incident and provide your root cause assessment and recommended action. If past similar incidents are listed, use them as guidance to maintain remediation consistency."""
 
@@ -71,8 +209,6 @@ Analyze this incident and provide your root cause assessment and recommended act
             analysis = _complete(system_prompt, user_message, max_tokens=512)
 
         # Robust regex-based parsing to handle bold tags and spacing variations from the model
-        import re
-
         rc_match = re.search(r"ROOT\s*CAUSE:\s*(.*)", analysis, re.IGNORECASE)
         ra_match = re.search(r"RECOMMENDED\s*ACTION:\s*(.*)", analysis, re.IGNORECASE)
 
@@ -97,7 +233,7 @@ Analyze this incident and provide your root cause assessment and recommended act
         state["recommended_action"] = "Manual investigation required."
 
     state["status"] = "awaiting_approval"
-    state["updated_at"] = datetime.now(UTC).isoformat()
+    state["updated_at"] = _now()
     return state
 
 
@@ -137,64 +273,78 @@ def decide_action(state: IncidentState) -> IncidentState:
     else:
         state["status"] = "awaiting_approval"
 
-    state["updated_at"] = datetime.now(UTC).isoformat()
+    state["updated_at"] = _now()
+    return state
+
+
+def _block(state: IncidentState, reason: str) -> IncidentState:
+    logger.warning(
+        "Incident %s remediation blocked by guardrails: %s",
+        state["incident_id"],
+        reason,
+    )
+    state["action_taken"] = f"BLOCKED BY SAFETY GUARDRAIL: {reason}"
+    state["status"] = "ignored"
+    state["updated_at"] = _now()
+    record_outcome(state, "blocked")
     return state
 
 
 def execute_action(state: IncidentState) -> IncidentState:
-    """Execute the remediation action (tools called here)."""
+    """Validate and execute the planned remediation for this incident."""
     metric = state["metric"]
-    action_log = []
 
-    # 1. Run Safety Guardrails before execution
-    from agent.guardrails import RemediationGuardrail
-
-    is_safe, reason = RemediationGuardrail.validate_command(
-        state.get("recommended_action", "")
+    # 1. Safety guardrails. The LLM's advice is screened for destructive intent
+    #    (a sign the analysis has gone wrong), and every command that will
+    #    ACTUALLY run is validated strictly.
+    ok, reason = RemediationGuardrail.validate_recommendation(
+        state.get("recommended_action") or ""
     )
-    if not is_safe:
-        logger.warning(
-            "Incident %s remediation blocked by guardrails: %s",
-            state["incident_id"],
-            reason,
+    if not ok:
+        return _block(state, f"{reason} (in recommended action)")
+
+    plan = plan_remediation(metric)
+    for command, _ in plan:
+        ok, reason = RemediationGuardrail.validate_command(command)
+        if not ok:
+            return _block(state, f"{reason} (command: {command})")
+
+    if not plan:
+        state["action_taken"] = (
+            f"No automated remediation defined for source '{metric['source']}' — "
+            "manual follow-up required."
         )
-        state["action_taken"] = f"BLOCKED BY SAFETY GUARDRAIL: {reason}"
         state["status"] = "ignored"
-        state["updated_at"] = datetime.now(UTC).isoformat()
+        state["updated_at"] = _now()
+        record_outcome(state, "no_action")
         return state
 
-    # 2. Execute if safe
+    # 2. Execute
     from agent.metrics import ACTION_DURATION
 
+    action_log = []
     with ACTION_DURATION.time():
-        if metric["source"] == "cpu":
-            from tools.k8s_tools import scale_deployment
+        for _, run in plan:
+            action_log.append(run())
 
-            result = scale_deployment("api-deployment", replicas=3)
-            action_log.append(result)
+    state["action_taken"] = "; ".join(action_log)
+    state["updated_at"] = _now()
 
-        elif metric["source"] == "database":
-            from tools.db_tools import kill_slow_queries
+    failed = any(marker in entry for entry in action_log for marker in _FAILURE_MARKERS)
+    if failed:
+        # Leave the incident open so a human can investigate and re-approve.
+        logger.error(
+            "Incident %s remediation failed: %s",
+            state["incident_id"],
+            state["action_taken"],
+        )
+        state["status"] = "awaiting_approval"
+        state["human_approved"] = None
+        record_outcome(state, "failed")
+        return state
 
-            result = kill_slow_queries()
-            action_log.append(result)
-
-        elif metric["source"] == "kubernetes":
-            from tools.k8s_tools import restart_pod
-
-            pod_name = metric["host"].split("/")[-1]
-            result = restart_pod(pod_name)
-            action_log.append(result)
-
-        elif metric["source"] == "memory":
-            from tools.k8s_tools import restart_pod
-
-            result = restart_pod("api-deployment")
-            action_log.append(result)
-
-    state["action_taken"] = "; ".join(action_log) if action_log else "No action taken."
     state["status"] = "resolved"
-    state["updated_at"] = datetime.now(UTC).isoformat()
+    record_outcome(state, "resolved")
 
     # Record MTTR (creation -> resolution).
     try:
@@ -213,14 +363,42 @@ def execute_action(state: IncidentState) -> IncidentState:
 def mark_ignored(state: IncidentState) -> IncidentState:
     state["status"] = "ignored"
     state["action_taken"] = "Human chose to ignore this incident."
-    state["updated_at"] = datetime.now(UTC).isoformat()
+    state["updated_at"] = _now()
+    record_outcome(state, "ignored")
     return state
+
+
+def _template_post_mortem(state: IncidentState) -> str:
+    metric = state["metric"]
+    return f"""# SRE Post-Mortem Report (Blameless)
+## Incident ID: {state['incident_id']}
+
+### 1. Executive Summary
+On {state['created_at']}, an incident of **{state['severity'].upper()}** severity was detected on host `{metric['host']}`. The metric `{metric['name']}` breached its threshold of {metric['threshold']} {metric['unit']} with a value of {metric['value']} {metric['unit']}. The incident was resolved automatically or via engineer approval.
+
+### 2. Timeline
+* **{state['created_at']}**: Incident detected by OpenSRE monitor loop.
+* **{state['created_at']}** (approx): Root cause analyzed and action recommendations generated.
+* **{state['updated_at']}**: Remediation executed / incident closed.
+
+### 3. Root Cause Analysis (RCA)
+**Assessment**:
+{state.get('root_cause') or 'No root cause assessment available.'}
+
+### 4. Remediation Executed
+* **Action Recommended**: `{state.get('recommended_action') or 'None'}`
+* **Action Log**: `{state.get('action_taken') or 'No actions logged.'}`
+* **Result**: Incident resolved.
+
+### 5. Prevention & Action Items
+- [ ] Monitor thresholds adjustments if necessary.
+- [ ] Implement permanent infrastructure patch to resolve root cause.
+- [ ] Conduct team review of this automated remediation flow.
+"""
 
 
 def _generate_post_mortem(state: IncidentState) -> str:
     """Generate a structured SRE post-mortem report and save it to disk."""
-    from pathlib import Path
-
     metric = state["metric"]
     incident_id = state["incident_id"]
 
@@ -240,53 +418,32 @@ Metric: {metric['name']}
 Breach Value: {metric['value']} {metric['unit']} (Threshold: {metric['threshold']})
 Host: {metric['host']}
 Severity: {state['severity']}
-Root Cause Identified: {state.get('root_cause', 'Unknown')}
-Action Executed: {state.get('action_taken', 'N/A')}
+Root Cause Identified: {state.get('root_cause') or 'Unknown'}
+Action Executed: {state.get('action_taken') or 'N/A'}
 Status: {state['status']}
 Created At: {state['created_at']}
 Resolved At: {state['updated_at']}
 """
 
     post_mortem_content = ""
-    try:
-        # Try the LLM provider first
-        post_mortem_content = _complete(system_prompt, user_message, max_tokens=1024)
-    except Exception as e:
-        logger.warning(
-            "Could not generate SRE post-mortem via the LLM provider: %s. Falling back to template.",
-            e,
-        )
-
-        # Markdown template fallback
-        post_mortem_content = f"""# SRE Post-Mortem Report (Blameless)
-## Incident ID: {incident_id}
-
-### 1. Executive Summary
-On {state['created_at']}, an incident of **{state['severity'].upper()}** severity was detected on host `{metric['host']}`. The metric `{metric['name']}` breached its threshold of {metric['threshold']} {metric['unit']} with a value of {metric['value']} {metric['unit']}. The incident was resolved automatically or via engineer approval.
-
-### 2. Timeline
-* **{state['created_at']}**: Incident detected by OpenSRE monitor loop.
-* **{state['created_at']}** (approx): Root cause analyzed and action recommendations generated.
-* **{state['updated_at']}**: Remediation executed / incident closed.
-
-### 3. Root Cause Analysis (RCA)
-**Assessment**:
-{state.get('root_cause', 'No root cause assessment available.')}
-
-### 4. Remediation Executed
-* **Action Recommended**: `{state.get('recommended_action', 'None')}`
-* **Action Log**: `{state.get('action_taken', 'No actions logged.')}`
-* **Result**: Incident resolved.
-
-### 5. Prevention & Action Items
-- [ ] Monitor thresholds adjustments if necessary.
-- [ ] Implement permanent infrastructure patch to resolve root cause.
-- [ ] Conduct team review of this automated remediation flow.
-"""
+    if _is_mock():
+        # Offline / test mode: never attempt a network call with the mock key.
+        post_mortem_content = _template_post_mortem(state)
+    else:
+        try:
+            post_mortem_content = _complete(
+                system_prompt, user_message, max_tokens=1024
+            )
+        except Exception as e:
+            logger.warning(
+                "Could not generate SRE post-mortem via the LLM provider: %s. Falling back to template.",
+                e,
+            )
+            post_mortem_content = _template_post_mortem(state)
 
     try:
-        post_mortem_dir = Path("post_mortems")
-        post_mortem_dir.mkdir(exist_ok=True)
+        post_mortem_dir = Path(config.post_mortem_dir)
+        post_mortem_dir.mkdir(parents=True, exist_ok=True)
         file_path = post_mortem_dir / f"incident_{incident_id}.md"
         file_path.write_text(post_mortem_content, encoding="utf-8")
         logger.info("Saved SRE post-mortem to %s", file_path)
@@ -298,26 +455,23 @@ On {state['created_at']}, an incident of **{state['severity'].upper()}** severit
 
 def critique_remediation(state: IncidentState) -> IncidentState:
     """
-    Self-reflection node: audits Claude's recommended action using a separate auditor prompt.
+    Self-reflection node: audits the recommended action using a separate auditor prompt.
     Scores confidence and writes critique notes.
     """
-    import re
-
     recommended_action = state.get("recommended_action", "")
     root_cause = state.get("root_cause", "")
     metric = state["metric"]
+    min_confidence = config.auto_approve_min_confidence
 
     if not recommended_action or recommended_action == "Manual investigation required.":
         state["confidence_score"] = 0
         state["critique"] = "No recommended action was generated."
         state["status"] = "awaiting_approval"
-        state["updated_at"] = datetime.now(UTC).isoformat()
+        state["updated_at"] = _now()
         return state
 
     # Mock evaluation for simulation / unit tests (any provider with a mock key)
     if _is_mock():
-        from agent.guardrails import RemediationGuardrail
-
         is_safe, reason = RemediationGuardrail.validate_command(recommended_action)
         if not is_safe:
             state["confidence_score"] = 15
@@ -329,10 +483,10 @@ def critique_remediation(state: IncidentState) -> IncidentState:
             )
 
         # Routing safety rule: low confidence forces manual approval
-        if state["confidence_score"] < 80:
+        if state["confidence_score"] < min_confidence:
             state["status"] = "awaiting_approval"
 
-        state["updated_at"] = datetime.now(UTC).isoformat()
+        state["updated_at"] = _now()
         return state
 
     system_prompt = """You are OpenSRE Auditor, an expert SRE Auditor.
@@ -348,7 +502,8 @@ CRITIQUE: <one sentence>"""
 Metric: {metric['name']}
 Severity: {state['severity']}
 Proposed Root Cause: {root_cause}
-Proposed Command/Remediation: {recommended_action}"""
+Proposed Command/Remediation: {recommended_action}
+Command OpenSRE will actually execute on approval: {state.get('planned_action') or 'N/A'}"""
 
     try:
         audit_output = _complete(system_prompt, user_message, max_tokens=256)
@@ -358,14 +513,17 @@ Proposed Command/Remediation: {recommended_action}"""
         )
         crit_match = re.search(r"CRITIQUE:\s*(.*)", audit_output, re.IGNORECASE)
 
-        confidence_score = int(score_match.group(1)) if score_match else 75
+        # An unparseable audit must never be treated as high confidence.
+        confidence_score = (
+            max(0, min(100, int(score_match.group(1)))) if score_match else 0
+        )
         critique = crit_match.group(1).strip() if crit_match else audit_output[:200]
 
         state["confidence_score"] = confidence_score
         state["critique"] = critique
 
         # Safety Fallback: low confidence forces manual human verification
-        if confidence_score < 80:
+        if confidence_score < min_confidence:
             logger.warning(
                 "Audit confidence score for incident %s is low (%d): %s",
                 state["incident_id"],
@@ -376,9 +534,9 @@ Proposed Command/Remediation: {recommended_action}"""
 
     except Exception as e:
         logger.error("Self-critique auditing failed: %s", e)
-        state["confidence_score"] = 50
+        state["confidence_score"] = 0
         state["critique"] = "Auditing failed — LLM provider error."
         state["status"] = "awaiting_approval"
 
-    state["updated_at"] = datetime.now(UTC).isoformat()
+    state["updated_at"] = _now()
     return state

@@ -40,7 +40,3 @@ jobs:
 
     - name: Run unit tests with coverage
       run: pytest --cov=. --cov-report=term-missing --cov-report=xml
-      env:
-        ANTHROPIC_API_KEY: "mock_key"
-        SIMULATION_MODE: "true"
-        OPENSRE_DB_PATH: "test_incidents.db"

@@ -55,7 +55,44 @@ class KubernetesMonitor(BaseMonitor):
                         )
                     )
         else:
-            # Production: call kubectl or kubernetes Python client here
-            pass
+            alerts.extend(self._poll_cluster(now))
 
+        return alerts
+
+    @staticmethod
+    def _poll_cluster(now: str) -> List[Metric]:
+        """Alert on containers stuck in CrashLoopBackOff past the restart threshold."""
+        from tools.k8s_tools import list_all_pods
+
+        data = list_all_pods()
+        if not data:
+            return []
+
+        threshold = config.k8s_restart_threshold
+        alerts: List[Metric] = []
+        for pod in data.get("items", []):
+            meta = pod.get("metadata", {})
+            statuses = pod.get("status", {}).get("containerStatuses") or []
+            crashing = [
+                cs
+                for cs in statuses
+                if (cs.get("state", {}).get("waiting") or {}).get("reason")
+                == "CrashLoopBackOff"
+            ]
+            if not crashing:
+                continue
+            restarts = max(cs.get("restartCount", 0) for cs in crashing)
+            if restarts < threshold:
+                continue
+            alerts.append(
+                Metric(
+                    source="kubernetes",
+                    name="pod_crash_loop",
+                    value=float(restarts),
+                    threshold=float(threshold),
+                    unit="count",
+                    host=f"{meta.get('namespace', 'default')}/{meta.get('name', '?')}",
+                    timestamp=now,
+                )
+            )
         return alerts

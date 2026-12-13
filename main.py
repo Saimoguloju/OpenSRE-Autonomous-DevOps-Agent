@@ -64,6 +64,11 @@ def _is_duplicate(metric: dict) -> bool:
     """
     fingerprint = _make_fingerprint(metric)
     now = time.monotonic()
+
+    # Drop expired windows so the map can't grow without bound.
+    for key in [k for k, exp in _alert_cooldown.items() if exp <= now]:
+        del _alert_cooldown[key]
+
     expires_at = _alert_cooldown.get(fingerprint, 0)
 
     if now < expires_at:
@@ -109,8 +114,9 @@ async def process_metric(
         severity,
     )
 
-    # Run LangGraph: ANALYZE → DECIDE (→ EXECUTE or AWAIT_HUMAN)
-    result = sre_graph.invoke(incident)
+    # Run LangGraph: ANALYZE → DECIDE (→ EXECUTE or AWAIT_HUMAN).
+    # LLM calls and remediation block, so run them off the event loop.
+    result = await asyncio.to_thread(sre_graph.invoke, incident)
     store.save(result)
 
     # Record incident metric
@@ -126,9 +132,10 @@ async def process_metric(
     # Broadcast to all enabled channels (Slack + Telegram + WhatsApp + console)
     slack_ts = await dispatcher.send_alert(result)
     if slack_ts:
-        store.update_status(
-            result["incident_id"], result["status"], slack_message_ts=slack_ts
-        )
+        # Column-only update: a human may already have pressed a button on
+        # the message we just posted, so don't rewrite status from `result`.
+        store.set_slack_ts(result["incident_id"], slack_ts)
+        result["slack_message_ts"] = slack_ts
 
     # Auto-resolved low-severity incidents get an immediate resolution notification
     if result["status"] == "resolved":
@@ -161,7 +168,8 @@ async def monitor_loop(
     while not stop_event.is_set():
         for monitor in monitors:
             try:
-                metrics = monitor.poll()
+                # poll() blocks (psutil sampling, kubectl, DB) — keep the loop free.
+                metrics = await asyncio.to_thread(monitor.poll)
                 for metric in metrics:
                     if _is_duplicate(metric):
                         continue  # Suppress duplicate alert — same issue still ongoing
@@ -255,9 +263,13 @@ def _print_recent_incidents(store: IncidentStore, limit: int) -> None:
     print()
 
 
-async def _amain(monitors, store, dispatcher, once: bool) -> None:
+async def _amain(monitors, store, dispatcher, once: bool, listeners: bool) -> None:
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
+    if listeners:
+        # Started here (inside the running loop) so approval results from the
+        # Slack/Telegram threads can be broadcast back onto this loop.
+        dispatcher.start_listeners()
     for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
         if sig is None:
             continue
@@ -312,14 +324,13 @@ def main():
     try:
         from observability import start_metrics_server
 
-        start_metrics_server(store=store, port=8000)
+        start_metrics_server(
+            store=store, host=config.metrics_host, port=config.metrics_port
+        )
     except Exception as e:
         logger.error("Failed to start metrics/health server: %s", e)
 
     dispatcher = NotificationDispatcher(store=store)
-    if not dry_run:
-        # Start Slack socket mode + Telegram polling (interactive approvals).
-        dispatcher.start_listeners()
 
     monitors = [
         CpuMonitor(),
@@ -330,7 +341,9 @@ def main():
     print(BANNER)
 
     try:
-        asyncio.run(_amain(monitors, store, dispatcher, once))
+        # Interactive listeners (Slack socket mode, Telegram polling) are
+        # skipped in --dry-run.
+        asyncio.run(_amain(monitors, store, dispatcher, once, listeners=not dry_run))
     except KeyboardInterrupt:
         logger.info("Interrupted — shutting down.")
 

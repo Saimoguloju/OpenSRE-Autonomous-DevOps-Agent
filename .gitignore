@@ -40,3 +40,9 @@ Thumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Generated post-mortems
+post_mortems/
+
+# Coverage report
+coverage.xml

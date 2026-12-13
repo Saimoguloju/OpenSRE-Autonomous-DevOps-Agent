@@ -37,8 +37,8 @@ def _route_after_human(
 
 
 def _await_human(state: IncidentState) -> IncidentState:
-    """Placeholder node — real approval comes via Slack callback updating the DB."""
-    logger.info("Incident %s awaiting human approval via Slack.", state["incident_id"])
+    """Placeholder node — real approval arrives via a Slack/Telegram callback."""
+    logger.info("Incident %s awaiting human approval.", state["incident_id"])
     return state
 
 

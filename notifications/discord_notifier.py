@@ -28,39 +28,45 @@ SEVERITY_COLOR = {
 }
 
 
+# Discord rejects the whole webhook call if an embed field exceeds this.
+_FIELD_LIMIT = 1024
+
+
+def _field(name: str, value, inline: bool = False) -> dict:
+    text = str(value) if value not in (None, "") else "—"
+    if len(text) > _FIELD_LIMIT:
+        text = text[: _FIELD_LIMIT - 1] + "…"
+    return {"name": name, "value": text, "inline": inline}
+
+
 def _build_alert_payload(incident: IncidentState) -> dict:
     metric = incident["metric"]
     color = SEVERITY_COLOR.get(incident["severity"], 9807270)
+    fields = [
+        _field("Incident ID", f"`{incident['incident_id']}`", inline=True),
+        _field("Metric", metric["name"], inline=True),
+        _field("Host", metric["host"]),
+        _field(
+            "Value",
+            f"{metric['value']} {metric['unit']} (threshold: {metric['threshold']})",
+        ),
+        _field("Root Cause", incident.get("root_cause") or "Analyzing..."),
+        _field(
+            "Recommended Action",
+            f"`{incident.get('recommended_action') or 'Pending...'}`",
+        ),
+    ]
+    if incident.get("planned_action"):
+        fields.append(_field("Fix It will run", f"`{incident['planned_action']}`"))
+    if incident.get("action_taken"):
+        fields.append(_field("Action Taken", incident["action_taken"]))
     return {
         "username": "OpenSRE",
         "embeds": [
             {
                 "title": f"🚨 OpenSRE Incident — {incident['severity'].upper()}",
                 "color": color,
-                "fields": [
-                    {
-                        "name": "Incident ID",
-                        "value": f"`{incident['incident_id']}`",
-                        "inline": True,
-                    },
-                    {"name": "Metric", "value": metric["name"], "inline": True},
-                    {"name": "Host", "value": metric["host"], "inline": False},
-                    {
-                        "name": "Value",
-                        "value": f"{metric['value']} {metric['unit']} (threshold: {metric['threshold']})",
-                        "inline": False,
-                    },
-                    {
-                        "name": "Root Cause",
-                        "value": incident.get("root_cause") or "Analyzing...",
-                        "inline": False,
-                    },
-                    {
-                        "name": "Recommended Action",
-                        "value": f"`{incident.get('recommended_action') or 'Pending...'}`",
-                        "inline": False,
-                    },
-                ],
+                "fields": fields,
             }
         ],
     }
@@ -74,7 +80,9 @@ def _build_resolution_payload(incident: IncidentState) -> dict:
             f"{emoji} Incident `{incident['incident_id']}` — "
             f"**{incident['status'].replace('_', ' ').upper()}**\n"
             f"Action: {incident.get('action_taken') or 'N/A'}"
-        ),
+        )[
+            :2000
+        ],  # Discord message content limit
     }
 
 

@@ -16,6 +16,7 @@ Setup:
   Production: Replace TWILIO_WHATSAPP_FROM with your approved WhatsApp Business number.
 """
 
+import asyncio
 import logging
 
 from agent.state import IncidentState
@@ -51,9 +52,13 @@ def _build_whatsapp_message(incident: IncidentState) -> str:
         f"",
         f"🛠️ Recommended Fix:",
         f"   {incident.get('recommended_action') or 'Pending...'}",
-        f"━━━━━━━━━━━━━━━━━━━━━━━━",
-        f"Approve or ignore from Slack or Telegram",
-        f"(WhatsApp is notify-only).",
+    ]
+    if incident.get("planned_action"):
+        lines += ["", "▶️ Fix It will run:", f"   {incident['planned_action']}"]
+    lines += [
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
+        "Approve or ignore from Slack or Telegram",
+        "(WhatsApp is notify-only).",
     ]
 
     return "\n".join(lines)
@@ -97,54 +102,45 @@ class WhatsAppNotifier:
                 )
                 self._enabled = False
 
-    async def send_alert(self, incident: IncidentState) -> bool:
-        """Send an incident alert to all configured WhatsApp numbers."""
-        if not self._enabled:
-            return False
-
-        message_body = _build_whatsapp_message(incident)
+    def _send_all(self, body: str, kind: str, incident_id: str) -> bool:
+        """Blocking Twilio calls — always invoked via asyncio.to_thread."""
         success = True
-
         for recipient in config.whatsapp_recipients:
             try:
                 self._client.messages.create(
-                    body=message_body,
+                    body=body,
                     from_=config.twilio_whatsapp_from,
                     to=recipient,
                 )
                 logger.info(
-                    "WhatsApp alert sent to %s for incident %s",
+                    "WhatsApp %s sent to %s for incident %s",
+                    kind,
                     recipient,
-                    incident["incident_id"],
+                    incident_id,
                 )
             except Exception as e:
-                logger.error("WhatsApp send_alert failed for %s: %s", recipient, e)
+                logger.error("WhatsApp %s failed for %s: %s", kind, recipient, e)
                 success = False
-
         return success
+
+    async def send_alert(self, incident: IncidentState) -> bool:
+        """Send an incident alert to all configured WhatsApp numbers."""
+        if not self._enabled:
+            return False
+        return await asyncio.to_thread(
+            self._send_all,
+            _build_whatsapp_message(incident),
+            "alert",
+            incident["incident_id"],
+        )
 
     async def send_update(self, incident: IncidentState) -> bool:
         """Send a resolution/status update to all WhatsApp numbers."""
         if not self._enabled:
             return False
-
-        message_body = _build_resolution_message(incident)
-        success = True
-
-        for recipient in config.whatsapp_recipients:
-            try:
-                self._client.messages.create(
-                    body=message_body,
-                    from_=config.twilio_whatsapp_from,
-                    to=recipient,
-                )
-                logger.info(
-                    "WhatsApp update sent to %s for incident %s",
-                    recipient,
-                    incident["incident_id"],
-                )
-            except Exception as e:
-                logger.error("WhatsApp send_update failed for %s: %s", recipient, e)
-                success = False
-
-        return success
+        return await asyncio.to_thread(
+            self._send_all,
+            _build_resolution_message(incident),
+            "update",
+            incident["incident_id"],
+        )

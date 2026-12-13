@@ -54,6 +54,23 @@ class DatabaseMonitor(BaseMonitor):
                             timestamp=now,
                         )
                     )
+        else:
+            from tools.db_tools import get_slow_queries
+
+            slow = get_slow_queries()
+            if slow:
+                worst = max(q["duration_ms"] for q in slow)
+                alerts.append(
+                    Metric(
+                        source="database",
+                        name="slow_query",
+                        value=float(round(worst)),
+                        threshold=float(config.slow_query_threshold_ms),
+                        unit="ms",
+                        host=f"{host}:db",
+                        timestamp=now,
+                    )
+                )
         return alerts
 
     def get_slow_queries(self) -> List[dict]:

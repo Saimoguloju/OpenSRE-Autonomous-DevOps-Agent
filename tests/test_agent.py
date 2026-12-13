@@ -1,6 +1,3 @@
-import os
-import shutil
-
 # Environment is configured in tests/conftest.py (simulation mode + mock key).
 from config import config
 from agent.state import new_incident
@@ -143,7 +140,8 @@ def test_execute_action_with_guardrail_failure(mock_metric):
     assert "BLOCKED BY SAFETY GUARDRAIL" in result["action_taken"]
 
 
-def test_execute_action_successful_simulated(mock_metric):
+def test_execute_action_successful_simulated(mock_metric, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)  # post_mortems/ is written relative to cwd
     incident = new_incident(mock_metric, "low")
     incident["recommended_action"] = "kubectl delete pod api-pod -n production"
     incident["status"] = "acting"
@@ -154,12 +152,10 @@ def test_execute_action_successful_simulated(mock_metric):
     assert "[SIMULATION]" in result["action_taken"]
 
     # Verify post-mortem report creation
-    post_mortem_file = f"post_mortems/incident_{incident['incident_id']}.md"
-    assert os.path.exists(post_mortem_file)
-
-    # Clean up post-mortem
-    if os.path.exists("post_mortems"):
-        shutil.rmtree("post_mortems")
+    post_mortem_file = (
+        tmp_path / "post_mortems" / f"incident_{incident['incident_id']}.md"
+    )
+    assert post_mortem_file.exists()
 
 
 # ── Observability Metrics Tests ─────────────────────────────────────────────
