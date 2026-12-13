@@ -1,0 +1,22 @@
+# Non-secret settings. Secrets (API keys, chat tokens, DATABASE_URL) live in the
+# "opensre-secrets" Secret — see secret.example.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opensre-config
+  namespace: opensre
+data:
+  # Start in simulation mode; flip to "false" once RBAC, approvers and
+  # DATABASE_URL are in place (see docs/DEPLOYMENT.md).
+  SIMULATION_MODE: "true"
+  AUTO_REMEDIATE: "false"
+  LLM_PROVIDER: "anthropic"
+  POLL_INTERVAL_SECONDS: "30"
+  ALERT_COOLDOWN_SECONDS: "300"
+  K8S_RESTART_THRESHOLD: "5"
+  REMEDIATION_NAMESPACE: "production"
+  REMEDIATION_DEPLOYMENT: "api-deployment"
+  CPU_SCALE_REPLICAS: "3"
+  SLACK_ALERT_CHANNEL: "#incidents"
+  # kubectl writes its discovery cache under $HOME; the root FS is read-only.
+  HOME: "/tmp"

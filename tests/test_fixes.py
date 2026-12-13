@@ -247,13 +247,6 @@ def test_process_metric_passes_slack_ts_to_update(temp_db, monkeypatch):
 
     monkeypatch.setattr(config, "auto_remediate", True)
     monkeypatch.setattr(config, "simulation_mode", True)
-    monkeypatch.setattr(
-        nodes,
-        "_complete",
-        lambda system, user, max_tokens=1024: (
-            "ROOT CAUSE: Memory leak.\nRECOMMENDED ACTION: Restart the pod"
-        ),
-    )
     seen = {}
 
     class FakeDispatcher:

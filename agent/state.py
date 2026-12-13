@@ -1,4 +1,4 @@
-from typing import TypedDict, Optional, Literal
+from typing import List, Literal, Optional, TypedDict
 from datetime import datetime, UTC
 
 
@@ -29,6 +29,14 @@ class IncidentState(TypedDict):
     human_approved: Optional[bool]
     confidence_score: Optional[int]  # AI Self-reflection confidence score
     critique: Optional[str]  # AI Self-reflection critique notes
+    root_cause_category: Optional[str]  # schemas.Category
+    evidence: Optional[List[str]]  # facts the model cited for its root cause
+    prompt_version: Optional[str]  # prompts.PROMPT_VERSION used for analysis
+    llm_input_tokens: Optional[int]  # tokens spent on this incident (all calls)
+    llm_output_tokens: Optional[int]
+    # Diagnostic text (pod logs, slow queries) gathered for analysis. Pre-set it
+    # to replay a recorded scenario (evals, --scenario); not persisted.
+    diagnostics: Optional[str]
 
 
 def new_incident(metric: Metric, severity: str) -> IncidentState:
@@ -50,4 +58,10 @@ def new_incident(metric: Metric, severity: str) -> IncidentState:
         human_approved=None,
         confidence_score=None,
         critique=None,
+        root_cause_category=None,
+        evidence=None,
+        prompt_version=None,
+        llm_input_tokens=0,
+        llm_output_tokens=0,
+        diagnostics=None,
     )

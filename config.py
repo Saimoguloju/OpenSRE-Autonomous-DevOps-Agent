@@ -17,7 +17,7 @@ class Config:
     )
     # OPENSRE_MODEL is kept for backward compatibility; it is the Anthropic model.
     model: str = field(
-        default_factory=lambda: os.getenv("OPENSRE_MODEL", "claude-sonnet-4-6")
+        default_factory=lambda: os.getenv("OPENSRE_MODEL", "claude-sonnet-5-5")
     )
 
     # ── OpenAI / OpenAI-compatible (optional) ────────────────────────────────
@@ -245,10 +245,16 @@ class Config:
             )
 
         if not self.simulation_mode and not self.db_url:
-            raise ValueError(
-                "DATABASE_URL is required when SIMULATION_MODE=false and real DB tools are used. "
-                "Example: postgresql://user:password@localhost:5432/mydb"
+            # Kubernetes/host monitoring works without a database; only the
+            # PostgreSQL monitor + remediation need it.
+            log.warning(
+                "DATABASE_URL is not set — the PostgreSQL slow-query monitor is "
+                "disabled. Example: postgresql://user:password@localhost:5432/mydb"
             )
+
+    @property
+    def database_monitoring_enabled(self) -> bool:
+        return self.simulation_mode or bool(self.db_url)
 
     @property
     def active_model(self) -> str:

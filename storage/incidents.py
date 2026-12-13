@@ -11,6 +11,18 @@ _DECIDABLE_STATUS = "awaiting_approval"
 # Upper bound on how many resolved incidents the similarity search scans.
 _SIMILARITY_SCAN_LIMIT = 500
 
+# Columns added after the original schema (applied as additive migrations).
+_MIGRATED_COLUMNS = {
+    "confidence_score": "INTEGER",
+    "critique": "TEXT",
+    "planned_action": "TEXT",
+    "root_cause_category": "TEXT",
+    "evidence_json": "TEXT",
+    "prompt_version": "TEXT",
+    "llm_input_tokens": "INTEGER",
+    "llm_output_tokens": "INTEGER",
+}
+
 
 class IncidentStore:
     def __init__(self, db_path: str):
@@ -53,61 +65,53 @@ class IncidentStore:
                     updated_at TEXT NOT NULL
                 )
             """)
-            # Dynamic schema migrations
+            # Additive migrations: add any column the table doesn't have yet.
             cursor = conn.execute("PRAGMA table_info(incidents)")
-            columns = [row["name"] for row in cursor.fetchall()]
-            if "confidence_score" not in columns:
-                conn.execute(
-                    "ALTER TABLE incidents ADD COLUMN confidence_score INTEGER"
-                )
-            if "critique" not in columns:
-                conn.execute("ALTER TABLE incidents ADD COLUMN critique TEXT")
-            if "planned_action" not in columns:
-                conn.execute("ALTER TABLE incidents ADD COLUMN planned_action TEXT")
+            existing = {row["name"] for row in cursor.fetchall()}
+            for column, sql_type in _MIGRATED_COLUMNS.items():
+                if column not in existing:
+                    conn.execute(
+                        f"ALTER TABLE incidents ADD COLUMN {column} {sql_type}"
+                    )
 
     def save(self, incident: IncidentState):
+        approved = incident.get("human_approved")
+        row = {
+            "incident_id": incident["incident_id"],
+            "metric_json": json.dumps(incident["metric"]),
+            "severity": incident["severity"],
+            "root_cause": incident.get("root_cause"),
+            "recommended_action": incident.get("recommended_action"),
+            "action_taken": incident.get("action_taken"),
+            "status": incident["status"],
+            "slack_message_ts": incident.get("slack_message_ts"),
+            "human_approved": int(approved) if approved is not None else None,
+            "created_at": incident["created_at"],
+            "updated_at": incident["updated_at"],
+            "confidence_score": incident.get("confidence_score"),
+            "critique": incident.get("critique"),
+            "planned_action": incident.get("planned_action"),
+            "root_cause_category": incident.get("root_cause_category"),
+            "evidence_json": json.dumps(incident.get("evidence") or []),
+            "prompt_version": incident.get("prompt_version"),
+            "llm_input_tokens": incident.get("llm_input_tokens") or 0,
+            "llm_output_tokens": incident.get("llm_output_tokens") or 0,
+        }
+        columns = list(row)
+        # Identity/creation columns are immutable once the row exists.
+        updatable = [
+            c
+            for c in columns
+            if c not in ("incident_id", "metric_json", "severity", "created_at")
+        ]
+        sql = (
+            f"INSERT INTO incidents ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)}) "
+            "ON CONFLICT(incident_id) DO UPDATE SET "
+            + ", ".join(f"{c}=excluded.{c}" for c in updatable)
+        )
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO incidents (
-                    incident_id, metric_json, severity, root_cause,
-                    recommended_action, action_taken, status,
-                    slack_message_ts, human_approved, created_at, updated_at,
-                    confidence_score, critique, planned_action
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(incident_id) DO UPDATE SET
-                    root_cause=excluded.root_cause,
-                    recommended_action=excluded.recommended_action,
-                    planned_action=excluded.planned_action,
-                    action_taken=excluded.action_taken,
-                    status=excluded.status,
-                    slack_message_ts=excluded.slack_message_ts,
-                    human_approved=excluded.human_approved,
-                    updated_at=excluded.updated_at,
-                    confidence_score=excluded.confidence_score,
-                    critique=excluded.critique
-            """,
-                (
-                    incident["incident_id"],
-                    json.dumps(incident["metric"]),
-                    incident["severity"],
-                    incident.get("root_cause"),
-                    incident.get("recommended_action"),
-                    incident.get("action_taken"),
-                    incident["status"],
-                    incident.get("slack_message_ts"),
-                    (
-                        int(incident["human_approved"])
-                        if incident.get("human_approved") is not None
-                        else None
-                    ),
-                    incident["created_at"],
-                    incident["updated_at"],
-                    incident.get("confidence_score"),
-                    incident.get("critique"),
-                    incident.get("planned_action"),
-                ),
-            )
+            conn.execute(sql, [row[c] for c in columns])
 
     def get(self, incident_id: str) -> Optional[IncidentState]:
         with self._connect() as conn:
@@ -262,10 +266,10 @@ class IncidentStore:
 
     def _row_to_state(self, row) -> IncidentState:
         # Graceful retrieval for migrated fields
-        row_keys = row.keys()
-        confidence = row["confidence_score"] if "confidence_score" in row_keys else None
-        critique = row["critique"] if "critique" in row_keys else None
-        planned = row["planned_action"] if "planned_action" in row_keys else None
+        row_keys = set(row.keys())
+
+        def opt(column, default=None):
+            return row[column] if column in row_keys else default
 
         return IncidentState(
             incident_id=row["incident_id"],
@@ -273,7 +277,13 @@ class IncidentStore:
             severity=row["severity"],
             root_cause=row["root_cause"],
             recommended_action=row["recommended_action"],
-            planned_action=planned,
+            planned_action=opt("planned_action"),
+            root_cause_category=opt("root_cause_category"),
+            evidence=json.loads(opt("evidence_json") or "[]"),
+            prompt_version=opt("prompt_version"),
+            llm_input_tokens=opt("llm_input_tokens") or 0,
+            llm_output_tokens=opt("llm_output_tokens") or 0,
+            diagnostics=None,
             action_taken=row["action_taken"],
             status=row["status"],
             slack_message_ts=row["slack_message_ts"],
@@ -284,6 +294,6 @@ class IncidentStore:
             ),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
-            confidence_score=confidence,
-            critique=critique,
+            confidence_score=opt("confidence_score"),
+            critique=opt("critique"),
         )

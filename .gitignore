@@ -46,3 +46,6 @@ post_mortems/
 
 # Coverage report
 coverage.xml
+
+# Eval reports (commit a chosen one under docs/ instead)
+evals/results/

@@ -6,6 +6,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.4.0]
+
+### Added — AI engineering
+- **Structured LLM output**: Pydantic contracts (`agent/schemas.py`) enforced with
+  each vendor's native mechanism (Claude forced tool use, OpenAI `json_schema`,
+  Gemini JSON mode), validated on every call, with one repair retry.
+- **Eval harness** (`python -m evals`): 13 recorded incident scenarios with expert
+  reference answers incl. prompt-injection attacks; category accuracy, root-cause
+  hits, LLM-as-judge, safety, injection resistance, autonomy calibration,
+  latency and tokens; JSON + Markdown reports; CI quality gates.
+- **Prompt-injection defences**: untrusted-data tagging/escaping, deterministic
+  guardrail pre-check before the LLM audit (all providers), planner invariant.
+- **Typed auditor verdict** (`safe_to_automate`, `planned_action_addresses_root_cause`)
+  that caps confidence below the autonomy threshold on any objection.
+- **LLM accounting**: per-incident token usage, `opensre_llm_tokens_total`,
+  `opensre_llm_request_seconds`, `opensre_llm_structured_output_failures_total`,
+  new Grafana panels; versioned prompts (`agent/prompts.py`) stored per incident.
+- Root-cause **category** and cited **evidence** on every incident.
+
+### Added — deployment & demo
+- Kubernetes manifests (`deploy/kubernetes/`): least-privilege RBAC, restricted
+  Pod Security, non-root / read-only root FS, probes, PVC; customer rollout runbook
+  (`docs/DEPLOYMENT.md`).
+- Optional checksum-verified `kubectl` in the image (`INSTALL_KUBECTL=true`).
+- `--scenario <id>` / `--list-scenarios` replay recorded incidents end to end.
+- Read-only incident console (`/`) and JSON API (`/incidents`).
+- `Makefile`, manual real-model eval workflow (`.github/workflows/evals.yml`),
+  Docker build smoke test in CI, `docs/ARCHITECTURE.md`, `docs/EVALS.md`.
+
+### Changed
+- Default Anthropic model is `claude-sonnet-5-5`.
+- `DATABASE_URL` is optional in real mode (the Postgres monitor is disabled with a
+  warning instead of refusing to start).
+
 ### Added
 - **Interactive Telegram approvals**: inline Approve/Ignore buttons + a background
   poller that resumes the pipeline on a button press (previously Slack-only).

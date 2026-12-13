@@ -19,12 +19,16 @@ def test_validate_passes_with_api_key_and_console_fallback(monkeypatch):
     Config().validate()
 
 
-def test_validate_requires_db_url_when_not_simulating(monkeypatch):
+def test_real_mode_without_db_url_warns_and_disables_db_monitor(monkeypatch, caplog):
+    # Kubernetes-only deployments must not be blocked by a missing DATABASE_URL.
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
     monkeypatch.setenv("SIMULATION_MODE", "false")
     monkeypatch.delenv("DATABASE_URL", raising=False)
-    with pytest.raises(ValueError, match="DATABASE_URL"):
-        Config().validate()
+    cfg = Config()
+    with caplog.at_level("WARNING", logger="opensre.config"):
+        cfg.validate()
+    assert "DATABASE_URL" in caplog.text
+    assert cfg.database_monitoring_enabled is False
 
 
 def test_validate_openai_provider_requires_openai_key(monkeypatch):

@@ -28,6 +28,26 @@ CLAUDE_LATENCY = Histogram(
     "Time spent in seconds calling the LLM provider for root cause analysis.",
 )
 
+# Provider-level LLM accounting (every call, including post-mortems and evals).
+LLM_TOKENS = Counter(
+    "opensre_llm_tokens_total",
+    "LLM tokens consumed, by provider, model and direction (input/output).",
+    ["provider", "model", "direction"],
+)
+
+LLM_LATENCY = Histogram(
+    "opensre_llm_request_seconds",
+    "Latency of individual LLM API calls.",
+    ["provider", "model"],
+    buckets=(0.25, 0.5, 1, 2, 4, 8, 15, 30, 60),
+)
+
+LLM_STRUCTURED_FAILURES = Counter(
+    "opensre_llm_structured_output_failures_total",
+    "LLM replies that failed JSON-schema validation (before/after repair).",
+    ["provider"],
+)
+
 ACTION_DURATION = Histogram(
     "opensre_action_duration_seconds",
     "Time spent in seconds executing remediation actions.",

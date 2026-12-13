@@ -1,0 +1,74 @@
+# Least-privilege access for OpenSRE.
+#
+#   Cluster-wide (read-only): list pods + read logs, for the CrashLoopBackOff
+#   monitor and for diagnostics fed to the LLM.
+#
+#   Per target namespace (write): ONLY the three remediation verbs OpenSRE can
+#   execute — delete a pod, rollout-restart a deployment, scale a deployment.
+#   Bind the Role in every namespace you want OpenSRE to remediate (the example
+#   binds "production"). System namespaces are additionally blocked in code by
+#   the guardrail, but the real boundary is this RBAC.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: opensre
+  namespace: opensre
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: opensre-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: opensre-reader
+subjects:
+  - kind: ServiceAccount
+    name: opensre
+    namespace: opensre
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: opensre-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: opensre-remediator
+  namespace: production
+rules:
+  # kubectl delete pod <name>
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "delete"]
+  # kubectl rollout restart deployment/<name>  (a PATCH of the pod template)
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "patch"]
+  # kubectl scale deployment <name> --replicas=N
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: opensre-remediator
+  namespace: production
+subjects:
+  - kind: ServiceAccount
+    name: opensre
+    namespace: opensre
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: opensre-remediator

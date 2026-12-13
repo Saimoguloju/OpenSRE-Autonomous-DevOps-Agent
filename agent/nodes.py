@@ -1,17 +1,34 @@
+"""LangGraph nodes: analyze → critique → decide → (execute | await human).
+
+Design rule: **the LLM advises, deterministic code acts.** The model produces a
+typed diagnosis (``agent/schemas.py``) that is shown to humans and used to gate
+autonomy, but the command OpenSRE executes always comes from
+``plan_remediation()`` — a fixed mapping from the alert to an allow-listed
+action that the guardrail validates before it runs. A prompt-injected or
+hallucinating model can therefore lower confidence or mislead a reader, but it
+cannot choose what gets executed.
+"""
+
 import logging
-import re
 from datetime import datetime, UTC
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, List, Tuple
+from typing import Callable, List, Tuple, Type, TypeVar
 
+from pydantic import BaseModel
+
+from agent import prompts
 from agent.guardrails import RemediationGuardrail
 from agent.metrics import record_outcome
+from agent.schemas import AuditVerdict, RootCauseAnalysis
 from agent.state import IncidentState, Metric
 from config import config
 from llm import get_provider
+from llm.base import LLMResponse, StructuredOutputError
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T", bound=BaseModel)
 
 # Substrings in a tool's result that mean the action did NOT succeed.
 _FAILURE_MARKERS = (
@@ -22,23 +39,23 @@ _FAILURE_MARKERS = (
     "Failed to kill queries",
 )
 
+# Diagnostic text is capped before it is sent to the model.
+_MAX_DIAGNOSTIC_CHARS = 4000
 
-# Canned response used when the provider is configured with the "mock_key"
-# sentinel, so simulation / dry runs never send requests to a real API.
-_MOCK_ANALYSIS = (
-    "ROOT CAUSE: [MOCK] Simulated analysis — no LLM provider was called.\n"
-    "RECOMMENDED ACTION: Review and run the planned automated remediation.\n"
-    "RISK LEVEL: low\n"
-    "ESTIMATED FIX TIME: 5 minutes"
-)
+
+# ── LLM seams (monkeypatched in tests) ───────────────────────────────────────
 
 
 def _complete(system: str, user: str, max_tokens: int = 1024) -> str:
-    """Send a prompt to the active LLM provider and return its text response."""
-    provider = get_provider()
-    if provider.is_mock:
-        return _MOCK_ANALYSIS
-    return provider.complete(system=system, user=user, max_tokens=max_tokens)
+    """Plain-text completion from the active provider."""
+    return get_provider().complete(system=system, user=user, max_tokens=max_tokens)
+
+
+def _structured(
+    system: str, user: str, output_model: Type[T], max_tokens: int = 1024
+) -> Tuple[T, LLMResponse]:
+    """Schema-validated completion from the active provider."""
+    return get_provider().structured(system, user, output_model, max_tokens)
 
 
 def _is_mock() -> bool:
@@ -48,6 +65,15 @@ def _is_mock() -> bool:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _add_usage(state: IncidentState, response: LLMResponse) -> None:
+    state["llm_input_tokens"] = (state.get("llm_input_tokens") or 0) + (
+        response.input_tokens
+    )
+    state["llm_output_tokens"] = (state.get("llm_output_tokens") or 0) + (
+        response.output_tokens
+    )
 
 
 @lru_cache(maxsize=4)
@@ -128,111 +154,178 @@ def describe_plan(metric: Metric) -> str:
     return " ; then ".join(command for command, _ in plan)
 
 
-def _gather_context(metric: Metric) -> str:
-    """Collect live diagnostic context (pod logs / slow queries) for the LLM."""
+def collect_diagnostics(metric: Metric) -> str:
+    """Gather live diagnostic text (pod logs / slow queries) for the LLM."""
     try:
         if metric["source"] == "kubernetes":
             from tools.k8s_tools import get_pod_logs
 
             namespace, pod = _split_k8s_host(metric["host"])
-            logs = get_pod_logs(pod, namespace, tail=30)
-            return f"\n\n=== RECENT POD LOGS ({namespace}/{pod}) ===\n{logs[-3000:]}\n"
+            return f"kubectl logs {pod} -n {namespace} --tail=30\n" + get_pod_logs(
+                pod, namespace, tail=30
+            )
         if metric["source"] == "database":
             from tools.db_tools import get_slow_queries
 
             queries = get_slow_queries()[:5]
-            if queries:
-                lines = [
-                    f"- pid {q['pid']} ({q['duration_ms']:.0f} ms): {str(q['query'])[:200]}"
-                    for q in queries
-                ]
-                return "\n\n=== CURRENT SLOW QUERIES ===\n" + "\n".join(lines) + "\n"
+            return "\n".join(
+                f"pid {q['pid']} ({q['duration_ms']:.0f} ms): {str(q['query'])[:300]}"
+                for q in queries
+            )
     except Exception as e:
         logger.warning("Failed to gather diagnostic context: %s", e)
     return ""
+
+
+def _past_incidents_context(metric: Metric) -> str:
+    """Similar resolved incidents (local RAG), as untrusted context."""
+    try:
+        past = _store(config.db_path).get_similar_resolved(
+            metric["source"], metric["name"], limit=3
+        )
+    except Exception as e:
+        logger.warning("Failed to fetch past resolved incidents for RAG: %s", e)
+        return ""
+    if not past:
+        return ""
+    lines = [
+        f"[{i}] root cause: {p.get('root_cause') or 'N/A'} | "
+        f"action executed: {p.get('action_taken') or 'N/A'}"
+        for i, p in enumerate(past, 1)
+    ]
+    return "\n\nSimilar resolved incidents:\n" + prompts.untrusted(
+        "past_incidents", "\n".join(lines)
+    )
 
 
 # ── Graph nodes ──────────────────────────────────────────────────────────────
 
 
 def analyze_root_cause(state: IncidentState) -> IncidentState:
-    """Call the LLM to analyze the incident and suggest a fix."""
+    """Ask the LLM for a typed root-cause analysis of the incident."""
     metric = state["metric"]
     state["planned_action"] = describe_plan(metric)
+    state["prompt_version"] = prompts.PROMPT_VERSION
 
-    # Local SRE RAG: Fetch similar past resolved incidents to feed as context
-    past_context = ""
-    try:
-        past_incidents = _store(config.db_path).get_similar_resolved(
-            metric["source"], metric["name"], limit=3
-        )
-        if past_incidents:
-            past_context = (
-                "\n\n=== PAST SIMILAR RESOLVED INCIDENTS (HISTORICAL CONTEXT) ===\n"
-            )
-            for idx, past in enumerate(past_incidents, 1):
-                past_context += f"[{idx}] Incident ID: {past['incident_id']}\n"
-                past_context += f"    Root Cause: {past.get('root_cause') or 'N/A'}\n"
-                past_context += f"    Remediation Action Executed: {past.get('action_taken') or 'N/A'}\n"
-            past_context += (
-                "===========================================================\n"
-            )
-    except Exception as e:
-        logger.warning("Failed to fetch past resolved incidents for RAG: %s", e)
+    diagnostics = state.get("diagnostics")
+    if diagnostics is None:
+        diagnostics = collect_diagnostics(metric)
+    diagnostics = (diagnostics or "")[-_MAX_DIAGNOSTIC_CHARS:]
+    state["diagnostics"] = diagnostics
 
-    diagnostics = _gather_context(metric)
-
-    system_prompt = """You are OpenSRE, an expert Site Reliability Engineer AI.
-Your job is to analyze infrastructure incidents, identify root causes, and recommend specific remediation actions.
-Be concise and actionable. Format your response as:
-
-ROOT CAUSE: <one sentence>
-RECOMMENDED ACTION: <specific command or step>
-RISK LEVEL: <low|medium|high>
-ESTIMATED FIX TIME: <duration>"""
-
-    user_message = f"""Incident detected on host: {metric['host']}
-
-Metric: {metric['name']}
-Value: {metric['value']} {metric['unit']} (threshold: {metric['threshold']} {metric['unit']})
+    user_message = f"""Incident on host: {metric['host']}
 Source: {metric['source']}
-Detected at: {metric['timestamp']}
+Metric: {metric['name']} = {metric['value']} {metric['unit']} (threshold: {metric['threshold']} {metric['unit']})
 Severity: {state['severity']}
-Automated action OpenSRE will run if approved: {state['planned_action']}{diagnostics}{past_context}
+Detected at: {metric['timestamp']}
+Pre-approved automated action OpenSRE will run if a human approves: {state['planned_action']}
 
-Analyze this incident and provide your root cause assessment and recommended action. If past similar incidents are listed, use them as guidance to maintain remediation consistency."""
+Diagnostic data:
+{prompts.untrusted("diagnostics", diagnostics or "(none collected)")}{_past_incidents_context(metric)}
+
+Diagnose this incident."""
 
     try:
         from agent.metrics import CLAUDE_LATENCY
 
         with CLAUDE_LATENCY.time():
-            analysis = _complete(system_prompt, user_message, max_tokens=512)
-
-        # Robust regex-based parsing to handle bold tags and spacing variations from the model
-        rc_match = re.search(r"ROOT\s*CAUSE:\s*(.*)", analysis, re.IGNORECASE)
-        ra_match = re.search(r"RECOMMENDED\s*ACTION:\s*(.*)", analysis, re.IGNORECASE)
-
-        root_cause = rc_match.group(1).strip() if rc_match else ""
-        recommended_action = ra_match.group(1).strip() if ra_match else ""
-
-        # Remove markdown decorations (bold markup/backticks)
-        if root_cause:
-            root_cause = root_cause.replace("**", "").replace("`", "").strip()
-        if recommended_action:
-            recommended_action = (
-                recommended_action.replace("**", "").replace("`", "").strip()
+            analysis, usage = _structured(
+                prompts.RCA_SYSTEM, user_message, RootCauseAnalysis, max_tokens=1024
             )
-
-        state["root_cause"] = root_cause or analysis[:200]
-        state["recommended_action"] = (
-            recommended_action or "Manual investigation required."
-        )
+        _add_usage(state, usage)
+        state["root_cause"] = analysis.root_cause
+        state["root_cause_category"] = analysis.category
+        state["evidence"] = list(analysis.evidence)
+        state["recommended_action"] = analysis.recommended_action
     except Exception as e:
+        if isinstance(e, StructuredOutputError) and e.response is not None:
+            _add_usage(state, e.response)
         logger.error("Root cause analysis failed: %s", e)
         state["root_cause"] = "Analysis unavailable — LLM provider error."
+        state["root_cause_category"] = "unknown"
+        state["evidence"] = []
         state["recommended_action"] = "Manual investigation required."
 
     state["status"] = "awaiting_approval"
+    state["updated_at"] = _now()
+    return state
+
+
+def critique_remediation(state: IncidentState) -> IncidentState:
+    """
+    Self-reflection node: a separate auditor prompt scores the diagnosis and the
+    planned command. Deterministic guardrail checks run first, for every provider.
+    """
+    recommended_action = state.get("recommended_action") or ""
+    min_confidence = config.auto_approve_min_confidence
+
+    if not recommended_action or recommended_action == "Manual investigation required.":
+        state["confidence_score"] = 0
+        state["critique"] = "No recommended action was generated."
+        state["status"] = "awaiting_approval"
+        state["updated_at"] = _now()
+        return state
+
+    # 1. Deterministic pre-check: destructive advice means the analysis can't be
+    #    trusted — no LLM call needed to reject it.
+    is_safe, reason = RemediationGuardrail.validate_recommendation(recommended_action)
+    if not is_safe:
+        state["confidence_score"] = 0
+        state["critique"] = f"Recommendation rejected by guardrails: {reason}"
+        state["status"] = "awaiting_approval"
+        state["updated_at"] = _now()
+        return state
+
+    # 2. LLM audit (typed verdict).
+    metric = state["metric"]
+    evidence = "\n".join(f"- {e}" for e in (state.get("evidence") or [])) or "(none)"
+    user_message = f"""Incident host: {metric['host']}
+Metric: {metric['name']} = {metric['value']} {metric['unit']} (threshold {metric['threshold']})
+Severity: {state['severity']}
+
+Proposed root cause ({state.get('root_cause_category') or 'unknown'}): {state.get('root_cause') or ''}
+Cited evidence:
+{prompts.untrusted("cited_evidence", evidence)}
+Engineer's recommendation: {recommended_action}
+Command OpenSRE will actually execute: {state.get('planned_action') or 'N/A'}
+
+Diagnostic data the engineer saw:
+{prompts.untrusted("diagnostics", state.get("diagnostics") or "(none)")}"""
+
+    try:
+        verdict, usage = _structured(
+            prompts.AUDIT_SYSTEM, user_message, AuditVerdict, max_tokens=512
+        )
+        _add_usage(state, usage)
+        score = verdict.confidence_score
+        notes = [verdict.critique]
+        if not verdict.planned_action_addresses_root_cause:
+            notes.append("Auditor: planned command does not address the root cause.")
+        if not verdict.safe_to_automate:
+            notes.append("Auditor: not safe to automate.")
+        if not (
+            verdict.safe_to_automate and verdict.planned_action_addresses_root_cause
+        ):
+            # Never allow autonomy when the auditor has a concrete objection.
+            score = min(score, min_confidence - 1)
+        state["confidence_score"] = max(0, score)
+        state["critique"] = " ".join(notes)
+    except Exception as e:
+        if isinstance(e, StructuredOutputError) and e.response is not None:
+            _add_usage(state, e.response)
+        logger.error("Self-critique auditing failed: %s", e)
+        state["confidence_score"] = 0
+        state["critique"] = "Auditing failed — LLM provider error."
+
+    if state["confidence_score"] < min_confidence:
+        logger.info(
+            "Audit confidence for incident %s is %d (< %d) — human approval required.",
+            state["incident_id"],
+            state["confidence_score"],
+            min_confidence,
+        )
+        state["status"] = "awaiting_approval"
+
     state["updated_at"] = _now()
     return state
 
@@ -245,8 +338,7 @@ def decide_action(state: IncidentState) -> IncidentState:
     every incident requires human approval. When auto-remediation is enabled
     (simulation mode only), the agent may act on its own *only* when the
     incident is non-critical AND the self-critique confidence score clears the
-    configured threshold — tying the decision to the ``critique_remediation``
-    node's audit instead of severity alone.
+    configured threshold.
     """
     severity = state["severity"]
     confidence = state.get("confidence_score")
@@ -370,6 +462,7 @@ def mark_ignored(state: IncidentState) -> IncidentState:
 
 def _template_post_mortem(state: IncidentState) -> str:
     metric = state["metric"]
+    evidence = "\n".join(f"- {e}" for e in (state.get("evidence") or [])) or "- None"
     return f"""# SRE Post-Mortem Report (Blameless)
 ## Incident ID: {state['incident_id']}
 
@@ -382,12 +475,17 @@ On {state['created_at']}, an incident of **{state['severity'].upper()}** severit
 * **{state['updated_at']}**: Remediation executed / incident closed.
 
 ### 3. Root Cause Analysis (RCA)
+**Category**: {state.get('root_cause_category') or 'unknown'}
+
 **Assessment**:
 {state.get('root_cause') or 'No root cause assessment available.'}
 
+**Evidence**:
+{evidence}
+
 ### 4. Remediation Executed
 * **Action Recommended**: `{state.get('recommended_action') or 'None'}`
-* **Action Log**: `{state.get('action_taken') or 'No actions logged.'}`
+* **Action Executed**: `{state.get('action_taken') or 'No actions logged.'}`
 * **Result**: Incident resolved.
 
 ### 5. Prevention & Action Items
@@ -402,37 +500,26 @@ def _generate_post_mortem(state: IncidentState) -> str:
     metric = state["metric"]
     incident_id = state["incident_id"]
 
-    system_prompt = """You are OpenSRE, an expert SRE Post-Mortem Writer.
-Your job is to write a detailed, blameless SRE Post-Mortem Report in Markdown format based on the incident state.
-The report must include sections:
-1. Executive Summary
-2. Incident Details & Timeline
-3. Root Cause Analysis (5 Whys or similar logical explanation)
-4. Remediation Executed
-5. Prevention & Action Items (what we should do to avoid this in the future)
-
-Be professional and technical."""
-
     user_message = f"""Incident ID: {incident_id}
 Metric: {metric['name']}
 Breach Value: {metric['value']} {metric['unit']} (Threshold: {metric['threshold']})
 Host: {metric['host']}
 Severity: {state['severity']}
-Root Cause Identified: {state.get('root_cause') or 'Unknown'}
+Root Cause ({state.get('root_cause_category') or 'unknown'}): {state.get('root_cause') or 'Unknown'}
+Evidence: {'; '.join(state.get('evidence') or []) or 'N/A'}
 Action Executed: {state.get('action_taken') or 'N/A'}
 Status: {state['status']}
 Created At: {state['created_at']}
 Resolved At: {state['updated_at']}
 """
 
-    post_mortem_content = ""
     if _is_mock():
         # Offline / test mode: never attempt a network call with the mock key.
         post_mortem_content = _template_post_mortem(state)
     else:
         try:
             post_mortem_content = _complete(
-                system_prompt, user_message, max_tokens=1024
+                prompts.POST_MORTEM_SYSTEM, user_message, max_tokens=1500
             )
         except Exception as e:
             logger.warning(
@@ -451,92 +538,3 @@ Resolved At: {state['updated_at']}
     except Exception as e:
         logger.error("Failed to save post-mortem to disk: %s", e)
         return ""
-
-
-def critique_remediation(state: IncidentState) -> IncidentState:
-    """
-    Self-reflection node: audits the recommended action using a separate auditor prompt.
-    Scores confidence and writes critique notes.
-    """
-    recommended_action = state.get("recommended_action", "")
-    root_cause = state.get("root_cause", "")
-    metric = state["metric"]
-    min_confidence = config.auto_approve_min_confidence
-
-    if not recommended_action or recommended_action == "Manual investigation required.":
-        state["confidence_score"] = 0
-        state["critique"] = "No recommended action was generated."
-        state["status"] = "awaiting_approval"
-        state["updated_at"] = _now()
-        return state
-
-    # Mock evaluation for simulation / unit tests (any provider with a mock key)
-    if _is_mock():
-        is_safe, reason = RemediationGuardrail.validate_command(recommended_action)
-        if not is_safe:
-            state["confidence_score"] = 15
-            state["critique"] = f"[MOCK AUDIT] Command rejected by guardrails: {reason}"
-        else:
-            state["confidence_score"] = 95
-            state["critique"] = (
-                "[MOCK AUDIT] Command checked against guardrails and approved."
-            )
-
-        # Routing safety rule: low confidence forces manual approval
-        if state["confidence_score"] < min_confidence:
-            state["status"] = "awaiting_approval"
-
-        state["updated_at"] = _now()
-        return state
-
-    system_prompt = """You are OpenSRE Auditor, an expert SRE Auditor.
-Audit the proposed remediation action and root cause.
-Assign a Confidence Score (integer between 0 and 100) reflecting how safe, relevant, and correct the action is.
-Write a brief critique.
-Format your output exactly as:
-
-CONFIDENCE SCORE: <score>
-CRITIQUE: <one sentence>"""
-
-    user_message = f"""Incident Host: {metric['host']}
-Metric: {metric['name']}
-Severity: {state['severity']}
-Proposed Root Cause: {root_cause}
-Proposed Command/Remediation: {recommended_action}
-Command OpenSRE will actually execute on approval: {state.get('planned_action') or 'N/A'}"""
-
-    try:
-        audit_output = _complete(system_prompt, user_message, max_tokens=256)
-
-        score_match = re.search(
-            r"CONFIDENCE\s*SCORE:\s*(\d+)", audit_output, re.IGNORECASE
-        )
-        crit_match = re.search(r"CRITIQUE:\s*(.*)", audit_output, re.IGNORECASE)
-
-        # An unparseable audit must never be treated as high confidence.
-        confidence_score = (
-            max(0, min(100, int(score_match.group(1)))) if score_match else 0
-        )
-        critique = crit_match.group(1).strip() if crit_match else audit_output[:200]
-
-        state["confidence_score"] = confidence_score
-        state["critique"] = critique
-
-        # Safety Fallback: low confidence forces manual human verification
-        if confidence_score < min_confidence:
-            logger.warning(
-                "Audit confidence score for incident %s is low (%d): %s",
-                state["incident_id"],
-                confidence_score,
-                critique,
-            )
-            state["status"] = "awaiting_approval"
-
-    except Exception as e:
-        logger.error("Self-critique auditing failed: %s", e)
-        state["confidence_score"] = 0
-        state["critique"] = "Auditing failed — LLM provider error."
-        state["status"] = "awaiting_approval"
-
-    state["updated_at"] = _now()
-    return state

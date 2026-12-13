@@ -15,6 +15,20 @@ RUN useradd --create-home --uid 10001 opensre
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Optional: bundle kubectl for real-mode Kubernetes remediation, e.g.
+#   docker build --build-arg INSTALL_KUBECTL=true -t opensre:1.4.0 .
+# The binary is verified against the official SHA-256 before install.
+ARG INSTALL_KUBECTL=false
+ARG KUBECTL_VERSION=v1.31.4
+ARG TARGETARCH=amd64
+RUN if [ "$INSTALL_KUBECTL" = "true" ]; then \
+      python -c "import hashlib,os,urllib.request as u; \
+b='https://dl.k8s.io/release/'+os.environ['KUBECTL_VERSION']+'/bin/linux/'+os.environ['TARGETARCH']+'/kubectl'; \
+d=u.urlopen(b).read(); s=u.urlopen(b+'.sha256').read().decode().split()[0]; \
+assert hashlib.sha256(d).hexdigest()==s, 'kubectl checksum mismatch'; \
+open('/usr/local/bin/kubectl','wb').write(d); os.chmod('/usr/local/bin/kubectl',0o755)"; \
+    fi
+
 # .dockerignore keeps .env, local DBs, venv and tests out of the image.
 COPY . .
 

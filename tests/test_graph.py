@@ -3,30 +3,74 @@
 import pytest
 
 from config import config
+from agent.schemas import AuditVerdict, RootCauseAnalysis
 from agent.state import new_incident
 import agent.nodes as nodes
 from agent.graph import sre_graph, resume_incident
+from llm.base import LLMResponse
 
-_ANALYSIS = (
-    "ROOT CAUSE: Pod was OOMKilled after a memory leak in the request handler.\n"
-    "RECOMMENDED ACTION: kubectl delete pod api-pod -n production\n"
-    "RISK LEVEL: medium\n"
-    "ESTIMATED FIX TIME: 2 minutes"
+_ANALYSIS = RootCauseAnalysis(
+    root_cause="Pod was OOMKilled after a memory leak in the request handler.",
+    category="resource_exhaustion",
+    evidence=["Last State: Terminated, Reason: OOMKilled"],
+    recommended_action="kubectl delete pod api-pod -n production",
+    risk_level="medium",
+    estimated_fix_minutes=2,
+)
+
+_VERDICT = AuditVerdict(
+    confidence_score=92,
+    planned_action_addresses_root_cause=True,
+    safe_to_automate=True,
+    critique="Evidence supports OOM; restarting the pod is a safe mitigation.",
 )
 
 
 @pytest.fixture
 def fake_claude(monkeypatch, tmp_path):
-    """Mock the LLM provider call and isolate post-mortem output to a temp dir.
+    """Mock the structured LLM seam and isolate post-mortem output to a temp dir.
 
-    Patching the provider-agnostic ``_complete`` seam means this test is
+    Patching the provider-agnostic ``_structured`` seam means this test is
     independent of which LLM provider is configured.
     """
+
+    def fake_structured(system, user, output_model, max_tokens=1024):
+        usage = LLMResponse(text="", input_tokens=100, output_tokens=20)
+        if output_model is RootCauseAnalysis:
+            return _ANALYSIS, usage
+        return _VERDICT, usage
+
+    monkeypatch.setattr(nodes, "_structured", fake_structured)
     monkeypatch.setattr(
-        nodes, "_complete", lambda system, user, max_tokens=1024: _ANALYSIS
+        nodes, "_complete", lambda system, user, max_tokens=1024: "# Post-mortem"
     )
     monkeypatch.chdir(tmp_path)  # post_mortems/ is written relative to cwd
     return tmp_path
+
+
+def test_pipeline_records_category_evidence_and_tokens(fake_claude, mock_metric):
+    result = sre_graph.invoke(new_incident(mock_metric, "high"))
+    assert result["root_cause_category"] == "resource_exhaustion"
+    assert result["evidence"] == ["Last State: Terminated, Reason: OOMKilled"]
+    assert result["llm_input_tokens"] == 200  # analysis + audit
+    assert result["llm_output_tokens"] == 40
+    assert result["prompt_version"]
+
+
+def test_auditor_objection_blocks_autonomy(fake_claude, mock_metric, monkeypatch):
+    monkeypatch.setattr(config, "auto_remediate", True)
+    monkeypatch.setattr(config, "simulation_mode", True)
+    objecting = _VERDICT.model_copy(update={"safe_to_automate": False})
+
+    def fake_structured(system, user, output_model, max_tokens=1024):
+        usage = LLMResponse(text="")
+        return (_ANALYSIS if output_model is RootCauseAnalysis else objecting), usage
+
+    monkeypatch.setattr(nodes, "_structured", fake_structured)
+    result = sre_graph.invoke(new_incident(mock_metric, "high"))
+    assert result["confidence_score"] < config.auto_approve_min_confidence
+    assert result["status"] == "awaiting_approval"
+    assert "not safe to automate" in result["critique"]
 
 
 def test_pipeline_parses_analysis_and_awaits_human(

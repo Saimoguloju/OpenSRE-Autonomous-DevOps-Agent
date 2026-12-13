@@ -32,3 +32,4 @@ dist/
 tests/
 grafana/
 *.log
+evals/results/

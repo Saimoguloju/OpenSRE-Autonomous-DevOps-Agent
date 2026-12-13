@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: opensre
+  labels:
+    app.kubernetes.io/name: opensre
+    # Enforce the "restricted" Pod Security Standard for the agent itself.
+    pod-security.kubernetes.io/enforce: restricted

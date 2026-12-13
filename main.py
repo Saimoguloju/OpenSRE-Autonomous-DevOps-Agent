@@ -102,8 +102,17 @@ async def process_metric(
     """Run one metric through the full LangGraph pipeline and notify all channels."""
     # Severity uses BaseMonitor's ratio formula (static — no instance needed)
     severity = BaseMonitor.severity(metric["value"], metric["threshold"])
+    await process_incident(new_incident(metric, severity), store, dispatcher)
 
-    incident = new_incident(metric, severity)
+
+async def process_incident(
+    incident: dict,
+    store: IncidentStore,
+    dispatcher: NotificationDispatcher,
+):
+    """Analyze, decide, (maybe) act on, persist and broadcast one incident."""
+    metric = incident["metric"]
+    severity = incident["severity"]
     store.save(incident)
     logger.info(
         "Incident %s created — %s = %.1f %s (severity: %s)",
@@ -242,6 +251,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Print the N most recent incidents from the store and exit (default 20).",
     )
     parser.add_argument(
+        "--scenario",
+        metavar="ID",
+        help="Replay a recorded incident from evals/scenarios.json through the "
+        "full pipeline (notifications + approvals) before monitoring starts. "
+        "Combine with --once to exit afterwards.",
+    )
+    parser.add_argument(
+        "--list-scenarios",
+        action="store_true",
+        help="List the replayable incident scenarios and exit.",
+    )
+    parser.add_argument(
         "--version", action="store_true", help="Print the OpenSRE version and exit."
     )
     return parser
@@ -263,13 +284,20 @@ def _print_recent_incidents(store: IncidentStore, limit: int) -> None:
     print()
 
 
-async def _amain(monitors, store, dispatcher, once: bool, listeners: bool) -> None:
+async def _amain(
+    monitors, store, dispatcher, once: bool, listeners: bool, scenario=None
+) -> None:
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     if listeners:
         # Started here (inside the running loop) so approval results from the
         # Slack/Telegram threads can be broadcast back onto this loop.
         dispatcher.start_listeners()
+    if scenario is not None:
+        from evals.harness import build_incident
+
+        logger.info("Replaying scenario '%s': %s", scenario["id"], scenario["title"])
+        await process_incident(build_incident(scenario), store, dispatcher)
     for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
         if sig is None:
             continue
@@ -285,7 +313,7 @@ def main():
     args = _build_arg_parser().parse_args()
 
     if args.version:
-        print("OpenSRE 1.3.0")
+        print("OpenSRE 1.4.0")
         return
 
     # Provider override (applies before config is read by the LLM layer).
@@ -303,6 +331,21 @@ def main():
     if args.list_incidents is not None:
         _print_recent_incidents(IncidentStore(config.db_path), args.list_incidents)
         return
+
+    from evals.harness import load_scenarios
+
+    if args.list_scenarios:
+        for s in load_scenarios():
+            print(f"{s['id']:<40} {s['title']}")
+        return
+
+    scenario = None
+    if args.scenario:
+        try:
+            scenario = load_scenarios(ids=[args.scenario])[0]
+        except ValueError as e:
+            print(f"{e}. Run with --list-scenarios to see the options.")
+            sys.exit(2)
 
     dry_run = args.dry_run
     once = args.once or dry_run
@@ -332,18 +375,25 @@ def main():
 
     dispatcher = NotificationDispatcher(store=store)
 
-    monitors = [
-        CpuMonitor(),
-        DatabaseMonitor(),
-        KubernetesMonitor(),
-    ]
+    monitors = [CpuMonitor(), KubernetesMonitor()]
+    if config.database_monitoring_enabled:
+        monitors.append(DatabaseMonitor())
 
     print(BANNER)
 
     try:
         # Interactive listeners (Slack socket mode, Telegram polling) are
         # skipped in --dry-run.
-        asyncio.run(_amain(monitors, store, dispatcher, once, listeners=not dry_run))
+        asyncio.run(
+            _amain(
+                monitors,
+                store,
+                dispatcher,
+                once,
+                listeners=not dry_run,
+                scenario=scenario,
+            )
+        )
     except KeyboardInterrupt:
         logger.info("Interrupted — shutting down.")
 
