@@ -6,7 +6,8 @@ services:
     env_file:
       - .env
     ports:
-      - "8000:8000"
+      # Bound to localhost: the console + /incidents API are unauthenticated.
+      - "127.0.0.1:8000:8000"
     volumes:
       # Incident DB and post-mortems (paths are set in the Dockerfile).
       - opensre_data:/app/data
@@ -16,7 +17,7 @@ services:
     container_name: opensre_prometheus
     restart: unless-stopped
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     depends_on:
@@ -27,7 +28,7 @@ services:
     container_name: opensre_grafana
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       # Set GRAFANA_ADMIN_PASSWORD in .env — compose refuses to start without it.
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}

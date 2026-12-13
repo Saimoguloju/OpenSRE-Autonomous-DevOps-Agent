@@ -1,6 +1,6 @@
 PY ?= python
 
-.PHONY: help install test lint fmt eval eval-judge eval-mock demo scenarios run console docker-build up k8s-apply
+.PHONY: help install test lint fmt eval eval-judge eval-mock demo demo-injection demo-assets scenarios run console docker-build up k8s-apply
 
 help:            ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
@@ -26,6 +26,13 @@ eval-judge:      ## Eval suite + LLM-as-judge grading + quality gates
 
 eval-mock:       ## Offline eval smoke run (no API key needed)
 	ANTHROPIC_API_KEY=mock_key LLM_PROVIDER=anthropic $(PY) -m evals --out evals/results/mock
+
+demo-injection:  ## Prompt-injection demo (add LIVE=1 to use your real model)
+	$(PY) scripts/demo_injection.py --pace 1 $(if $(LIVE),--live,)
+
+demo-assets:     ## Re-record docs/demo/injection-demo.{cast,svg} from real output
+	$(PY) scripts/demo_injection.py --cast docs/demo/injection-demo.cast > /dev/null
+	$(PY) scripts/cast_to_svg.py docs/demo/injection-demo.cast docs/demo/injection-demo.svg
 
 scenarios:       ## List replayable incident scenarios
 	$(PY) main.py --list-scenarios

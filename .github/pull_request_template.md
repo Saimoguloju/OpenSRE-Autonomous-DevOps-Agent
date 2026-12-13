@@ -17,6 +17,10 @@ Closes #<issue-number>
 - [ ] Added/updated tests for the change
 - [ ] Updated docs (README / CHANGELOG) where relevant
 - [ ] Runs in simulation mode without real cloud credentials
+- [ ] Prompt / schema / agent-node changes: `PROMPT_VERSION` bumped and eval
+      summaries (before → after) pasted below
+- [ ] New remediation actions come from `plan_remediation` (never from LLM output)
+      and the required RBAC is documented
 
 ## Screenshots / logs (optional)
 ```

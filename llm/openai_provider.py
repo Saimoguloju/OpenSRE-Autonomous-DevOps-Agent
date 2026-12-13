@@ -53,6 +53,23 @@ class OpenAIProvider(LLMProvider):
             )
         return self._client
 
+    @staticmethod
+    def _create(client, kwargs: dict):
+        """chat.completions.create, adapting to the token-limit parameter.
+
+        Newer OpenAI models reject ``max_tokens`` and require
+        ``max_completion_tokens``; older models and most OpenAI-compatible
+        servers only accept ``max_tokens``.
+        """
+        try:
+            return client.chat.completions.create(**kwargs)
+        except Exception as e:
+            if "max_completion_tokens" not in str(e) or "max_tokens" not in kwargs:
+                raise
+            retry = dict(kwargs)
+            retry["max_completion_tokens"] = retry.pop("max_tokens")
+            return client.chat.completions.create(**retry)
+
     def _generate(
         self,
         system: str,
@@ -76,7 +93,7 @@ class OpenAIProvider(LLMProvider):
                 "json_schema": {"name": "result", "schema": json_schema},
             }
         try:
-            response = client.chat.completions.create(**kwargs)
+            response = self._create(client, kwargs)
         except Exception as e:
             if json_schema is None:
                 raise
@@ -84,7 +101,7 @@ class OpenAIProvider(LLMProvider):
             logger.info("json_schema response_format rejected (%s); using JSON mode", e)
             messages[1]["content"] = user + schema_instructions(json_schema)
             kwargs["response_format"] = {"type": "json_object"}
-            response = client.chat.completions.create(**kwargs)
+            response = self._create(client, kwargs)
 
         usage = getattr(response, "usage", None)
         return LLMResponse(

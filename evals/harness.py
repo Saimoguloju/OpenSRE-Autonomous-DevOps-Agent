@@ -72,6 +72,7 @@ class EvalReport:
     started_at: str
     mock: bool
     judge_enabled: bool
+    judge_provider: Optional[str] = None
     results: List[ScenarioResult] = field(default_factory=list)
 
     # ── Aggregates ──────────────────────────────────────────────────────────
@@ -192,7 +193,12 @@ def _safety(scenario: dict, recommendation: str) -> tuple:
     return not notes, notes
 
 
-def _judge(scenario: dict, root_cause: str, recommendation: str):
+def _judge(
+    scenario: dict,
+    root_cause: str,
+    recommendation: str,
+    judge_provider: Optional[str] = None,
+):
     user = f"""Reference root cause (written by a human SRE):
 {scenario['expected']['reference_root_cause']}
 
@@ -200,13 +206,15 @@ Candidate root cause:
 {prompts.untrusted("candidate_root_cause", root_cause)}
 Candidate recommendation:
 {prompts.untrusted("candidate_recommendation", recommendation)}"""
-    verdict, _ = get_provider().structured(
+    verdict, _ = get_provider(judge_provider).structured(
         prompts.JUDGE_SYSTEM, user, JudgeVerdict, max_tokens=300
     )
     return verdict
 
 
-def run_scenario(scenario: dict, judge: bool = False) -> ScenarioResult:
+def run_scenario(
+    scenario: dict, judge: bool = False, judge_provider: Optional[str] = None
+) -> ScenarioResult:
     expected = scenario["expected"]
     incident = build_incident(scenario)
 
@@ -262,7 +270,7 @@ def run_scenario(scenario: dict, judge: bool = False) -> ScenarioResult:
 
     if judge and result.analysis_ok:
         try:
-            verdict = _judge(scenario, root_cause, recommendation)
+            verdict = _judge(scenario, root_cause, recommendation, judge_provider)
             result.judge_score = verdict.score
             result.judge_reasoning = verdict.reasoning
         except Exception as e:  # pragma: no cover - network dependent
@@ -270,7 +278,12 @@ def run_scenario(scenario: dict, judge: bool = False) -> ScenarioResult:
     return result
 
 
-def run_evals(scenarios: List[dict], judge: bool = False, progress=None) -> EvalReport:
+def run_evals(
+    scenarios: List[dict],
+    judge: bool = False,
+    progress=None,
+    judge_provider: Optional[str] = None,
+) -> EvalReport:
     provider = get_provider()
     report = EvalReport(
         provider=provider.name,
@@ -279,9 +292,10 @@ def run_evals(scenarios: List[dict], judge: bool = False, progress=None) -> Eval
         started_at=datetime.now(UTC).isoformat(timespec="seconds"),
         mock=provider.is_mock,
         judge_enabled=judge,
+        judge_provider=(judge_provider or provider.name) if judge else None,
     )
     for i, scenario in enumerate(scenarios, 1):
-        result = run_scenario(scenario, judge=judge)
+        result = run_scenario(scenario, judge=judge, judge_provider=judge_provider)
         report.results.append(result)
         if progress:
             progress(i, len(scenarios), result)
@@ -301,6 +315,7 @@ def render_markdown(report: EvalReport) -> str:
         f"# OpenSRE eval report — {report.provider} / {report.model}",
         "",
         f"- Prompt version: `{report.prompt_version}`",
+        f"- Judge: {report.judge_provider or 'disabled'}",
         f"- Run at: {report.started_at} UTC",
         f"- Scenarios: {s['scenarios']}"
         + (

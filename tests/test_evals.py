@@ -119,3 +119,12 @@ def test_markdown_report_lists_every_scenario():
     )
     md = render_markdown(report)
     assert "`k8s-oomkilled-crashloop`" in md and "`memory-slow-leak`" in md
+
+
+def test_judge_provider_is_recorded_and_scores(monkeypatch):
+    report = run_evals(
+        load_scenarios(ids=["memory-slow-leak"]), judge=True, judge_provider="claude"
+    )
+    assert report.judge_provider == "claude"
+    assert report.results[0].judge_score == 3  # mock judge
+    assert "Judge: claude" in render_markdown(report)

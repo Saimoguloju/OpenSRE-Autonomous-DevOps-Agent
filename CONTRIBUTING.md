@@ -33,8 +33,12 @@ cp .env.example .env              # set ANTHROPIC_API_KEY (SIMULATION_MODE=true 
    ```
 5. **Test** — all tests must pass and new behavior needs a test:
    ```bash
-   pytest
+   pytest            # or: make test
+   make eval-mock    # offline smoke run of the eval harness
    ```
+   If you change a prompt, a schema in `agent/schemas.py`, or the analysis/audit
+   nodes, bump `PROMPT_VERSION` in `agent/prompts.py` and include before/after
+   `python -m evals --judge` summaries in the PR.
 6. **Commit** using [Conventional Commits](https://www.conventionalcommits.org/):
    `feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`.
 7. **Open a Pull Request** with a clear description of *what* changed and *why*.
@@ -55,7 +59,9 @@ pytest --cov=. --cov-report=term-missing   # with coverage
 - **Add a monitor** (Redis, Nginx, Elasticsearch) — subclass `BaseMonitor` in `monitors/`.
 - **Add a notification channel** (Discord, PagerDuty, MS Teams) — add a notifier in
   `notifications/` and register it in `dispatcher.py`.
-- **Add a remediation tool** in `tools/` and wire it into `agent/nodes.execute_action`.
+- **Add a remediation tool** in `tools/` and map an alert source to it in
+  `agent/nodes.plan_remediation` (the LLM must never choose the command).
+- **Add an eval scenario** to `evals/scenarios.json` from a real (redacted) incident.
 - **Improve test coverage** for any module.
 
 See the **Extending OpenSRE** section of the [README](README.md) for code templates.

@@ -41,6 +41,12 @@ def main() -> int:
     parser.add_argument(
         "--judge", action="store_true", help="Grade answers with LLM-as-judge."
     )
+    parser.add_argument(
+        "--judge-provider",
+        metavar="NAME",
+        help="Provider used as the judge (default: same as the subject). Using a "
+        "different provider avoids self-preference bias.",
+    )
     parser.add_argument("--only", nargs="+", metavar="ID", help="Scenario ids.")
     parser.add_argument(
         "--out",
@@ -77,7 +83,12 @@ def main() -> int:
             f"{r.latency_s:.1f}s"
         )
 
-    report = run_evals(scenarios, judge=args.judge, progress=progress)
+    report = run_evals(
+        scenarios,
+        judge=args.judge or bool(args.judge_provider),
+        progress=progress,
+        judge_provider=args.judge_provider,
+    )
     json_path, md_path = write_report(report, Path(args.out))
     s = report.summary
 

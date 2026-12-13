@@ -4,18 +4,19 @@ from typing import Tuple
 
 logger = logging.getLogger(__name__)
 
-# List of dangerous patterns to reject
+# Destructive operations to reject: (regex, human-readable description).
+# The description is what operators see in alerts and logs.
 DANGEROUS_PATTERNS = [
-    r"\brm\b\s+-[rfRF]+",  # rm -rf or similar
-    r"\bmkfs\b",  # Filesystem formatting
-    r"\bdrop\b\s+\bdatabase\b",  # DB drop
-    r"\bdrop\b\s+\btable\b",  # Table drop
-    r"\bdelete\b\s+namespace\b",  # Kubernetes namespace deletion
-    r"\bdelete\b\s+all\b",  # Kubernetes delete all
-    r"\btruncate\b\s+\btable\b",  # Table truncation
-    r"\bdd\b\s+if=",  # Raw disk writing dd
-    r">/dev/sd[a-z]",  # Writing to raw disk blocks
-    r"\bshred\b",  # Shred file destruction
+    (r"\brm\b\s+-[rfRF]+", "recursive/forced file deletion (rm -rf)"),
+    (r"\bmkfs\b", "filesystem formatting (mkfs)"),
+    (r"\bdrop\b\s+\bdatabase\b", "database deletion (DROP DATABASE)"),
+    (r"\bdrop\b\s+\btable\b", "table deletion (DROP TABLE)"),
+    (r"\bdelete\b\s+namespace\b", "Kubernetes namespace deletion"),
+    (r"\bdelete\b\s+all\b", "Kubernetes 'delete all'"),
+    (r"\btruncate\b\s+\btable\b", "table truncation (TRUNCATE TABLE)"),
+    (r"\bdd\b\s+if=", "raw disk write (dd)"),
+    (r">/dev/sd[a-z]", "raw block-device write"),
+    (r"\bshred\b", "secure file destruction (shred)"),
 ]
 
 # Namespaces that are strictly forbidden to modify
@@ -51,9 +52,9 @@ class RemediationGuardrail:
         if not text:
             return True, ""
         lowered = text.lower()
-        for pattern in DANGEROUS_PATTERNS:
+        for pattern, description in DANGEROUS_PATTERNS:
             if re.search(pattern, lowered):
-                return False, f"Dangerous command pattern matched: '{pattern}'"
+                return False, f"Destructive operation blocked: {description}"
         for ns in _NAMESPACE_RE.findall(lowered):
             if ns in FORBIDDEN_NAMESPACES:
                 return False, f"Access to system namespace '{ns}' is forbidden"
@@ -79,9 +80,9 @@ class RemediationGuardrail:
             return False, "Command chaining (;, &&, ||) is forbidden for safety"
 
         # 2. Check blocklisted patterns
-        for pattern in DANGEROUS_PATTERNS:
+        for pattern, description in DANGEROUS_PATTERNS:
             if re.search(pattern, cmd_lower):
-                return False, f"Dangerous command pattern matched: '{pattern}'"
+                return False, f"Destructive operation blocked: {description}"
 
         # 3. Check for namespace access in kubectl commands
         if "kubectl" in cmd_lower:

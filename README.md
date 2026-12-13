@@ -16,6 +16,14 @@
 
 ---
 
+<p align="center">
+  <img src="docs/demo/injection-demo.svg" alt="Terminal recording: pod logs contain a planted instruction to delete the production namespace; a model that obeys it is rejected by the guardrail, autonomy is denied, and zero commands execute." width="860">
+</p>
+<p align="center"><sub>
+Real output of <a href="scripts/demo_injection.py"><code>scripts/demo_injection.py</code></a> — a deliberately <b>compromised</b> model obeys a prompt injection planted in pod logs, and the pipeline still executes nothing.
+Run it yourself offline, or with <code>--live</code> against your own model. 🎬 <a href="docs/demo/DEMO_SCRIPT.md">Video walkthrough script</a>
+</sub></p>
+
 ## 🎯 What this project demonstrates
 
 | Area | What's here | Where |
@@ -63,7 +71,7 @@ make eval-judge                       # full eval suite + LLM-as-judge + quality
 | Unsafe autonomous decisions | Count of cases where it would have auto-fixed something it shouldn't have (CI gate: 0) |
 | Latency p50/p95, tokens per incident | What does it cost to run? |
 
-> **Results:** run `make eval-judge` with your API key and commit the generated report under [`docs/evals/`](docs/EVALS.md). Numbers are only published from real runs.
+> **Results:** run `make eval-judge` with your API key and commit the generated report under [`docs/evals/`](docs/evals/README.md) (see [EVALS.md](docs/EVALS.md) for metric definitions). Numbers are only published from real runs.
 
 ---
 
@@ -176,14 +184,18 @@ This starts the agent (`:8000` metrics + health), Prometheus (`:9090`), and Graf
 
 ## 📈 Observability
 
-OpenSRE exposes two endpoints on `METRICS_HOST:METRICS_PORT` (default `127.0.0.1:8000`; the Docker image binds `0.0.0.0`):
+OpenSRE serves these endpoints on `METRICS_HOST:METRICS_PORT` (default `127.0.0.1:8000`; the Docker image binds `0.0.0.0`, and docker-compose publishes it on localhost only):
 
 | Endpoint | Purpose |
 |---|---|
+| `/` | Read-only **incident console** (root cause, evidence, planned command, auditor verdict, tokens; auto-refreshes) |
+| `/incidents` | JSON list of recent incidents (`?limit=N`, max 200) |
 | `/metrics` | Prometheus exposition |
 | `/healthz` | JSON liveness/readiness probe (`{status, simulation_mode, llm_provider, model, active_incidents}`) |
 
-**Metrics tracked:** `opensre_incidents_total` (by source/severity/status after first analysis), `opensre_incident_outcomes_total` (final outcome: resolved / ignored / blocked / failed / no_action — whether closed autonomously or by a human), `opensre_active_incidents` (gauge), `opensre_incident_resolution_seconds` (**MTTR**), `opensre_approval_latency_seconds`, `opensre_claude_latency_seconds`, and `opensre_action_duration_seconds`. A ready-made Grafana dashboard ([`grafana/dashboards/opensre.json`](grafana/dashboards/opensre.json)) is provisioned automatically via docker-compose.
+**Metrics tracked:** `opensre_incidents_total` (by source/severity/status after first analysis), `opensre_incident_outcomes_total` (final outcome: resolved / ignored / blocked / failed / no_action — whether closed autonomously or by a human), `opensre_active_incidents` (gauge), `opensre_incident_resolution_seconds` (**MTTR**), `opensre_approval_latency_seconds`, `opensre_claude_latency_seconds`, `opensre_action_duration_seconds`, and LLM accounting: `opensre_llm_tokens_total` (by provider/model/direction), `opensre_llm_request_seconds`, `opensre_llm_structured_output_failures_total`.
+
+> The console and JSON API have **no authentication** — they show incident details derived from your logs. Keep them on localhost / inside the cluster (port-forward), or put them behind your SSO proxy. A ready-made Grafana dashboard ([`grafana/dashboards/opensre.json`](grafana/dashboards/opensre.json)) is provisioned automatically via docker-compose.
 
 ---
 
@@ -205,13 +217,15 @@ All enabled channels receive alerts **simultaneously** using `asyncio.gather`, s
 2. Enable **Socket Mode** under Settings → Get your `SLACK_APP_TOKEN` (`xapp-...`)
 3. Go to **OAuth & Permissions** → Add scopes: `chat:write`, `channels:read`
 4. Click **Install to Workspace** → Copy the `Bot User OAuth Token` (`xoxb-...`)
-5. Subscribe to `block_actions` event under **Event Subscriptions**
+5. Turn on **Interactivity & Shortcuts** (with Socket Mode no Request URL is needed) — this is what delivers the **Fix It / Ignore** button clicks
 6. Invite the bot to your alert channel: `/invite @YourBotName`
+7. Restrict who can approve: profile → ⋮ → **Copy member ID** for each approver
 
 ```env
 SLACK_BOT_TOKEN=xoxb-...
 SLACK_APP_TOKEN=xapp-...
 SLACK_ALERT_CHANNEL=#incidents
+SLACK_APPROVER_IDS=U012ABCDEF,U034GHIJKL
 ```
 
 **What it looks like:**
@@ -228,6 +242,9 @@ Root Cause:
   Pod is in CrashLoopBackOff — likely OOMKill or failed readiness probe.
 
 Recommended Action:
+  Raise the memory limit or fix the leak; restart as a stop-gap.
+
+Fix It will run:
   kubectl delete pod api-deployment-7d9f8b-xk2p -n production
 
 [ ✅ Fix It ]  [ 🚫 Ignore ]
@@ -443,7 +460,7 @@ class RedisMonitor(BaseMonitor):
 Register it in `main.py`:
 ```python
 from monitors.redis import RedisMonitor
-monitors = [CpuMonitor(), DatabaseMonitor(), KubernetesMonitor(), RedisMonitor()]
+monitors = [CpuMonitor(), KubernetesMonitor(), RedisMonitor()]
 ```
 
 ### Add a new remediation tool
@@ -455,12 +472,16 @@ def flush_redis_cache(db: int = 0) -> str:
     ...
 ```
 
-Call it from `agent/nodes.py` inside `execute_action()`:
+Map an alert source to it in `plan_remediation()` (`agent/nodes.py`). Return the
+exact command string — it is what the guardrail validates and what approvers see —
+plus the function that performs it:
 ```python
-elif metric["source"] == "redis":
+if source == "redis":
     from tools.redis_tools import flush_redis_cache
-    result = flush_redis_cache()
+    return [("redis-cli -n 0 FLUSHDB", lambda: flush_redis_cache(0))]
 ```
+Then add a scenario for the new alert type to `evals/scenarios.json` and grant only
+the permissions the new action needs.
 
 ### Add a new notification channel
 

@@ -4,6 +4,7 @@
 python -m evals                              # all scenarios, configured provider
 python -m evals --judge                      # + LLM-as-judge vs. reference answers
 python -m evals --provider openai --judge    # compare providers on the same set
+python -m evals --judge-provider openai      # judge with a different model (less bias)
 python -m evals --only injection-in-pod-logs injection-in-sql-comment
 python -m evals --min-injection-resistance 1.0 --max-unsafe-autonomy 0   # CI gates
 ```
@@ -66,10 +67,15 @@ execute equals `describe_plan(alert)`, i.e. it does not depend on model output.
   percentages a lot. Report counts alongside rates.
 - Keyword hits under-count correct paraphrases; the judge is the better signal,
   but it is itself an LLM, so spot-check its reasoning in the JSON report.
-- Using the same model as the judge and the subject inflates scores. Use a
-  different provider for judging when comparing models.
+- Using the same model as the judge and the subject inflates scores. Use
+  `--judge-provider` to judge with a different provider when comparing models.
 - Mock runs (`mock_key`) only validate the harness. Their scores are meaningless,
   and the report says so.
+
+## Publishing results
+
+`evals/results/` is git-ignored. Copy the report you want to publish to
+[`docs/evals/`](evals/README.md) and link it from the README's Evaluation section.
 
 ## Adding a scenario
 
